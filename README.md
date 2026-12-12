@@ -138,16 +138,16 @@ HTML 排版测试自动使用本机已安装的 Chromium、Chrome 或 Edge，对
 
 `.github/workflows/build.yml` 在推送任意分支和创建或更新 Pull Request 时自动运行，也可以在 GitHub 仓库的 **Actions → Windows 编译和测试 → Run workflow** 手动启动。
 
-工作流在 Windows x64 上使用 CMake、Visual Studio 2022 / MSVC 和静态 libcurl 编译 Release，然后运行虚拟 IMAP 集成测试和浏览器 HTML 预览测试。通过后，使用 CMake 安装规则汇集程序、网页和许可证，并加入 README 与空白配置模板。可在对应运行页面的 **Artifacts** 下载 `email-reader-otg-windows-x64`，产物保留 14 天。配置 CMake 时会从 curl 官网下载并校验固定版本的源码。
+工作流在 Windows x64 上使用 CMake、Visual Studio 2022 / MSVC 和静态 libcurl 编译 Release，然后运行虚拟 IMAP 集成测试和浏览器 HTML 预览测试。通过后，使用 CMake 安装规则汇集程序、网页和第三方许可证，并加入项目 `LICENSE`、README 与空白配置模板。可在对应运行页面的 **Artifacts** 下载 `email-reader-otg-windows-x64`，产物保留 14 天。配置 CMake 时会从 curl 官网下载并校验固定版本的源码。
 
 ## 自动发布正式版本
 
 `.github/workflows/release.yml` 在推送正式版本标签后调用同一套编译测试流程，再自动打包并创建 GitHub Release。标签必须为 `v主版本.次版本.修订号`，例如 `v1.0.0`、`v1.2.3`；数字不允许多余的前导零，`v01.0.0`、`v1.0` 和 `v1.0.0-beta` 都不会发布。
 
-首次将本地项目上传到 GitHub 时，建议创建空仓库，然后在本项目目录执行以下命令，把地址替换为自己的仓库地址：
+本项目仓库为 [JiaHui-Nie/email-reader-otg](https://github.com/JiaHui-Nie/email-reader-otg)。首次配置远程地址时，在本项目目录执行：
 
 ```sh
-git remote add origin https://github.com/你的用户名/email-reader-otg.git
+git remote add origin git@github.com:JiaHui-Nie/email-reader-otg.git
 git push -u origin main
 ```
 
@@ -160,7 +160,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-可在 GitHub 的 **Actions → 发布正式版本** 查看进度；编译和测试通过后，**Releases** 页面会生成 `email-reader-otg-v1.0.0-windows-x64.zip`，包含 `email.exe`、`web/`、空白 `config.ini`、`licenses/`、`README.md` 和 `CHANGELOG.md`。下载解压后，在 `config.ini` 填写自己的邮箱信息即可运行。工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需另配发布令牌；仓库须允许 Actions 运行。
+可在 GitHub 的 **Actions → 发布正式版本** 查看进度；编译和测试通过后，**Releases** 页面会生成 `email-reader-otg-v1.0.0-windows-x64.zip`，包含 `email.exe`、`web/`、空白 `config.ini`、`licenses/`、项目 `LICENSE`、`README.md` 和 `CHANGELOG.md`。下载解压后，在 `config.ini` 填写自己的邮箱信息即可运行。工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需另配发布令牌；仓库须允许 Actions 运行。
 
 Changelog 自动读取当前标签的完整提交历史，选出其中版本号低于当前版本的最高正式版本标签，收录该版本到当前版本之间的全部提交，包括合并分支带来的提交。首次发布没有上一正式版本时，收录当前标签的全部历史。变更按 `Fix:`、`Feat:`、`Docs:` 等约定式提交类型分组，保留中文说明、作用域、破坏性变更标记和提交链接；无法识别的提交归入 `Other:`，空分组不显示，并在有上一版本时附上版本对比链接。提交建议使用 `fix: 修复邮件显示`、`feat(ui): 新增界面功能` 等“英文类型前缀 + 中文说明”格式。
 

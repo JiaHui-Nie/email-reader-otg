@@ -76,7 +76,7 @@ jobs:
         working-directory: portable
         run: >-
           python -m zipfile -c "../email-reader-otg-${RELEASE_TAG}-windows-x64.zip"
-          email.exe web config.ini licenses README.md CHANGELOG.md
+          email.exe web config.ini licenses LICENSE README.md CHANGELOG.md
 
       - name: 创建或更新版本说明和附件
         env:

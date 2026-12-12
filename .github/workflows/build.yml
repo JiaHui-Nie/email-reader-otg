@@ -51,7 +51,7 @@ jobs:
         run: cmake --install build --config Release --prefix portable
 
       - name: 加入说明和空白配置模板
-        run: Copy-Item README.md, config.ini -Destination portable
+        run: Copy-Item README.md, LICENSE, config.ini -Destination portable
 
       - name: 上传编译产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
