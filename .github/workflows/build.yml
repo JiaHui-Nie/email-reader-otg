@@ -1,4 +1,4 @@
-name: Windows 编译和测试
+name: 多平台编译和测试
 
 on:
   push:
@@ -12,34 +12,90 @@ permissions:
 
 jobs:
   build:
-    name: Windows x64 Release
-    runs-on: windows-2022
+    name: ${{ matrix.platform }} ${{ matrix.architecture }} Release
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            architecture: x64
+          - runner: ubuntu-22.04
+            platform: linux
+            architecture: x64
+          - runner: macos-15-intel
+            platform: macos
+            architecture: x64
+          - runner: macos-15
+            platform: macos
+            architecture: arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
+    env:
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
+      PACKAGE_PLATFORM: ${{ matrix.platform }}
+      PACKAGE_ARCHITECTURE: ${{ matrix.architecture }}
+      PACKAGE_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
     defaults:
       run:
-        shell: pwsh
+        shell: bash
     steps:
       - name: 检出源码
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: 安装 Python
+        id: python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-          architecture: x64
+          architecture: ${{ matrix.architecture }}
+
+      - name: 安装 Linux libcurl 开发库
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
 
       - name: 验证 Changelog 版本历史处理
         run: python .github/scripts/test_generate_changelog.py
 
-      - name: 配置 CMake 和静态依赖
+      - name: 配置 Windows CMake 和静态依赖
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
         run: >-
           cmake -S . -B build -G "Visual Studio 17 2022" -A x64
           -DBUILD_TESTING=ON
           -DEMAIL_BUNDLED_CURL=ON
           -DEMAIL_STATIC_RUNTIME=ON
-          "-DPython3_EXECUTABLE=$env:pythonLocation/python.exe"
+          "-DPython3_EXECUTABLE=$env:PYTHON_EXECUTABLE"
+
+      - name: 配置 Linux CMake
+        if: runner.os == 'Linux'
+        env:
+          PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: >-
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=ON -DEMAIL_BUNDLED_CURL=OFF
+          "-DPython3_EXECUTABLE=$PYTHON_EXECUTABLE"
+
+      - name: 配置 macOS CMake 和系统 SDK 依赖
+        if: runner.os == 'macOS'
+        env:
+          PYTHON_EXECUTABLE: ${{ steps.python.outputs.python-path }}
+        run: |
+          macos_sdk="$(xcrun --show-sdk-path)"
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_TESTING=ON -DEMAIL_BUNDLED_CURL=OFF \
+            "-DPython3_EXECUTABLE=$PYTHON_EXECUTABLE" \
+            "-DCMAKE_OSX_SYSROOT=$macos_sdk" \
+            "-DCURL_INCLUDE_DIR=$macos_sdk/usr/include" \
+            "-DCURL_LIBRARY=$macos_sdk/usr/lib/libcurl.tbd"
 
       - name: 编译 Release
         run: cmake --build build --config Release --parallel
@@ -51,13 +107,51 @@ jobs:
         run: cmake --install build --config Release --prefix portable
 
       - name: 加入说明和空白配置模板
-        run: Copy-Item README.md, LICENSE, config.ini -Destination portable
+        run: cp README.md LICENSE config.ini portable/
+
+      - name: 为正式版本生成 Changelog
+        if: github.ref_type == 'tag'
+        run: >-
+          python .github/scripts/generate_changelog.py
+          --tag "$PACKAGE_VERSION"
+          --repository "$GITHUB_REPOSITORY"
+          --server-url "$GITHUB_SERVER_URL"
+          --output portable/CHANGELOG.md
+
+      - name: 打包对应平台的程序
+        working-directory: portable
+        run: |
+          mkdir -p ../dist
+          package_name="email-reader-otg${PACKAGE_VERSION:+-$PACKAGE_VERSION}-${PACKAGE_PLATFORM}-${PACKAGE_ARCHITECTURE}"
+          executable=email
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            executable=email.exe
+          fi
+          files=("$executable" web config.ini licenses LICENSE README.md)
+          if [[ -f CHANGELOG.md ]]; then
+            files+=(CHANGELOG.md)
+          fi
+          if [[ "$RUNNER_OS" == 'Windows' ]]; then
+            python -m zipfile -c "../dist/$package_name.zip" "${files[@]}"
+          else
+            tar -czf "../dist/$package_name.tar.gz" "${files[@]}"
+          fi
 
       - name: 上传编译产物
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: email-reader-otg-windows-x64
-          path: portable/
+          name: email-reader-otg-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: dist/
           if-no-files-found: error
           retention-days: 14
+          overwrite: true
+
+      - name: 保存失败测试的诊断日志
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs-${{ matrix.platform }}-${{ matrix.architecture }}
+          path: build/Testing/Temporary/LastTest.log
+          if-no-files-found: ignore
+          retention-days: 7
           overwrite: true

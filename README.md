@@ -128,7 +128,7 @@ ctest --test-dir build -C Release --output-on-failure
 
 HTML 排版测试自动使用本机已安装的 Chromium、Chrome 或 Edge，对比原始 HTML 与清理后预览的实际字体、背景、表格和图片尺寸，并检查脚本隔离和清理前的资源请求。没有浏览器时，CTest 跳过该项；也可运行 `python tests/preview.py --browser "浏览器程序路径"`，或用 `python tests/preview.py --serve --port 18082` 在浏览器中查看测试页面。
 
-目前已在 Windows x64（MinGW-w64 / GCC 15.2、Visual Studio 2026 / MSVC 19.52）完成构建、集成测试和浏览器 HTML 预览验证。GitHub Actions 配置使用 Visual Studio 2022，首次推送后可在 Actions 页面确认该环境的运行结果。Linux、macOS 已加入构建和平台适配，尚未在对应系统实测。
+本地已在 Windows x64（MinGW-w64 / GCC 15.2、Visual Studio 2026 / MSVC 19.52）完成构建、集成测试和浏览器 HTML 预览验证。GitHub Actions 另外使用 Visual Studio 2022、Ubuntu 22.04 和 macOS 15 进行构建与测试，各平台的运行结果以 Actions 页面为准。
 
 若只想预览界面，可运行 `python tests/demo.py --exe build/email.exe`，再打开 `http://localhost:18080`。该模式使用临时配置、虚拟邮件以及端口 18081 的本地图片服务器，不修改本目录的 `config.ini`；可在 HTML 模式检查内嵌和外链图片，按 Ctrl+C 结束。
 
@@ -136,13 +136,24 @@ HTML 排版测试自动使用本机已安装的 Chromium、Chrome 或 Edge，对
 
 ## GitHub Actions 自动编译
 
-`.github/workflows/build.yml` 在推送任意分支和创建或更新 Pull Request 时自动运行，也可以在 GitHub 仓库的 **Actions → Windows 编译和测试 → Run workflow** 手动启动。
+`.github/workflows/build.yml` 在推送任意分支和创建或更新 Pull Request 时自动运行，也可以在 GitHub 仓库的 **Actions → 多平台编译和测试 → Run workflow** 手动启动。
 
-工作流在 Windows x64 上使用 CMake、Visual Studio 2022 / MSVC 和静态 libcurl 编译 Release，然后运行虚拟 IMAP 集成测试和浏览器 HTML 预览测试。通过后，使用 CMake 安装规则汇集程序、网页和第三方许可证，并加入项目 `LICENSE`、README 与空白配置模板。可在对应运行页面的 **Artifacts** 下载 `email-reader-otg-windows-x64`，产物保留 14 天。配置 CMake 时会从 curl 官网下载并校验固定版本的源码。
+工作流使用 CMake 并行构建以下四种 Release，每种都运行虚拟 IMAP 集成测试、浏览器 HTML 预览测试和 Changelog 脚本测试：
+
+| 平台与架构 | 构建环境和依赖 | Artifacts 名称 | 内部压缩包 |
+| --- | --- | --- | --- |
+| Windows x64 | Windows 2022、Visual Studio 2022 / MSVC；静态 libcurl 和运行库 | `email-reader-otg-windows-x64` | `email-reader-otg-windows-x64.zip` |
+| Linux x64 | Ubuntu 22.04、GCC；系统 libcurl、Iconv | `email-reader-otg-linux-x64` | `email-reader-otg-linux-x64.tar.gz` |
+| macOS x64（Intel） | macOS 15 Intel、Apple Clang；系统 SDK 的 libcurl、Iconv | `email-reader-otg-macos-x64` | `email-reader-otg-macos-x64.tar.gz` |
+| macOS arm64（Apple Silicon） | macOS 15 arm64、Apple Clang；系统 SDK 的 libcurl、Iconv | `email-reader-otg-macos-arm64` | `email-reader-otg-macos-arm64.tar.gz` |
+
+测试通过后，使用 CMake 安装规则汇集程序、网页和第三方许可证，并加入项目 `LICENSE`、README 与空白配置模板。可在对应运行页面的 **Artifacts** 下载适合自己平台的产物，保留 14 天。Linux 和 macOS 的程序封装在 `tar.gz` 中，下载后还需解开这一层，以保留可执行权限。各平台任务独立运行，某个平台失败时仍会继续验证其他平台；失败测试的诊断日志另存为 `test-logs-平台-架构`，保留 7 天。Python 测试统一使用 UTF-8 输出，兼容 Windows 执行器的默认语言环境。
+
+Windows 配置 CMake 时会从 curl 官网下载并校验固定版本源码；Linux 链接 Ubuntu 提供的动态 libcurl，运行环境需有对应依赖，例如 `sudo apt install libcurl4 ca-certificates`。macOS 链接系统 libcurl 和 Iconv，不依赖构建机的 Homebrew 库。Linux 包以 Ubuntu 22.04 的系统库为基准，不保证能在更旧的发行版上运行。
 
 ## 自动发布正式版本
 
-`.github/workflows/release.yml` 在推送正式版本标签后调用同一套编译测试流程，再自动打包并创建 GitHub Release。标签必须为 `v主版本.次版本.修订号`，例如 `v1.0.0`、`v1.2.3`；数字不允许多余的前导零，`v01.0.0`、`v1.0` 和 `v1.0.0-beta` 都不会发布。
+`.github/workflows/release.yml` 在推送正式版本标签后调用同一套多平台编译测试流程，全部通过后再汇集压缩包并创建 GitHub Release。标签必须为 `v主版本.次版本.修订号`，例如 `v1.0.0`、`v1.2.3`；数字不允许多余的前导零，`v01.0.0`、`v1.0` 和 `v1.0.0-beta` 都不会发布。
 
 本项目仓库为 [JiaHui-Nie/email-reader-otg](https://github.com/JiaHui-Nie/email-reader-otg)。首次配置远程地址时，在本项目目录执行：
 
@@ -160,7 +171,14 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-可在 GitHub 的 **Actions → 发布正式版本** 查看进度；编译和测试通过后，**Releases** 页面会生成 `email-reader-otg-v1.0.0-windows-x64.zip`，包含 `email.exe`、`web/`、空白 `config.ini`、`licenses/`、项目 `LICENSE`、`README.md` 和 `CHANGELOG.md`。下载解压后，在 `config.ini` 填写自己的邮箱信息即可运行。工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需另配发布令牌；仓库须允许 Actions 运行。
+可在 GitHub 的 **Actions → 发布正式版本** 查看进度；四个平台的编译和测试全部通过后，**Releases** 页面会提供：
+
+- `email-reader-otg-v1.0.0-windows-x64.zip`
+- `email-reader-otg-v1.0.0-linux-x64.tar.gz`
+- `email-reader-otg-v1.0.0-macos-x64.tar.gz`
+- `email-reader-otg-v1.0.0-macos-arm64.tar.gz`
+
+每份压缩包包含对应平台的 `email.exe` 或 `email`、`web/`、空白 `config.ini`、`licenses/`、项目 `LICENSE`、`README.md` 和 `CHANGELOG.md`。下载解压后，在 `config.ini` 填写自己的邮箱信息即可运行；Linux、macOS 在终端执行 `./email`。工作流使用 GitHub 自动提供的 `GITHUB_TOKEN`，无需另配发布令牌；仓库须允许 Actions 运行。
 
 Changelog 自动读取当前标签的完整提交历史，选出其中版本号低于当前版本的最高正式版本标签，收录该版本到当前版本之间的全部提交，包括合并分支带来的提交。首次发布没有上一正式版本时，收录当前标签的全部历史。变更按 `Fix:`、`Feat:`、`Docs:` 等约定式提交类型分组，保留中文说明、作用域、破坏性变更标记和提交链接；无法识别的提交归入 `Other:`，空分组不显示，并在有上一版本时附上版本对比链接。提交建议使用 `fix: 修复邮件显示`、`feat(ui): 新增界面功能` 等“英文类型前缀 + 中文说明”格式。
 

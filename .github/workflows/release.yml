@@ -61,8 +61,9 @@ jobs:
       - name: 下载已通过测试的编译产物
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
-          name: email-reader-otg-windows-x64
-          path: portable
+          pattern: email-reader-otg-*
+          path: dist
+          merge-multiple: true
 
       - name: 根据版本历史生成 Changelog
         run: >-
@@ -70,13 +71,13 @@ jobs:
           --tag "$RELEASE_TAG"
           --repository "$GITHUB_REPOSITORY"
           --server-url "$GITHUB_SERVER_URL"
-          --output portable/CHANGELOG.md
+          --output CHANGELOG.md
 
-      - name: 打包 Windows x64 便携版
-        working-directory: portable
-        run: >-
-          python -m zipfile -c "../email-reader-otg-${RELEASE_TAG}-windows-x64.zip"
-          email.exe web config.ini licenses LICENSE README.md CHANGELOG.md
+      - name: 确认四个平台的发布包齐全
+        run: |
+          for target in windows-x64.zip linux-x64.tar.gz macos-x64.tar.gz macos-arm64.tar.gz; do
+            test -s "dist/email-reader-otg-${RELEASE_TAG}-${target}"
+          done
 
       - name: 创建或更新版本说明和附件
         env:
@@ -84,10 +85,10 @@ jobs:
         run: |
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-              --title "$RELEASE_TAG" --notes-file portable/CHANGELOG.md
+              --title "$RELEASE_TAG" --notes-file CHANGELOG.md
           else
             gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
-              --title "$RELEASE_TAG" --notes-file portable/CHANGELOG.md
+              --title "$RELEASE_TAG" --notes-file CHANGELOG.md
           fi
           gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
-            "email-reader-otg-${RELEASE_TAG}-windows-x64.zip" --clobber
+            dist/* --clobber
