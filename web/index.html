@@ -1,0 +1,259 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>本地邮箱</title>
+  <style>
+    :root { color-scheme: light; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #243247; background: #f3f5f8; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button { font: inherit; cursor: pointer; }
+    button:focus-visible { outline: 3px solid #82b7ff; outline-offset: 2px; }
+    header { padding: 22px 30px; border-bottom: 1px solid #e2e7ef; display: flex; align-items: center; gap: 20px; background: white; }
+    h1 { font-size: 21px; margin: 0 0 5px; color: #1f4d86; }
+    .sub { color: #718096; font-size: 13px; overflow-wrap: anywhere; }
+    .header-info { flex: 1; }
+    #refresh { background: #2469b4; color: white; border: 0; border-radius: 7px; padding: 9px 18px; }
+    #refresh:disabled { opacity: .55; cursor: default; }
+    #notice { padding: 13px 20px; margin: 16px 22px 0; border-radius: 7px; background: #fff3db; border: 1px solid #efcf96; font-size: 14px; overflow-wrap: anywhere; }
+    #notice[hidden] { display: none; }
+    main { display: grid; grid-template-columns: 340px minmax(0,1fr); margin: 18px 22px 22px; border: 1px solid #e0e6ee; border-radius: 10px; overflow: hidden; background: white; min-height: 73vh; }
+    aside { border-right: 1px solid #e0e6ee; background: #fbfcfe; }
+    .list-title { font-size: 13px; padding: 15px 18px; font-weight: 600; color: #718096; border-bottom: 1px solid #e9edf3; }
+    #list { max-height: 76vh; overflow-y: auto; }
+    .mail { background: transparent; border: 0; border-bottom: 1px solid #e9edf3; padding: 16px 18px; text-align: left; width: 100%; display: block; color: inherit; }
+    .mail:hover { background: #f0f5fc; }
+    .mail.selected { background: #e9f1fc; box-shadow: inset 3px 0 #2469b4; }
+    .mail .subject { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin: 7px 0; }
+    .mail.unread .subject { font-weight: 650; }
+    .sender { font-size: 13px; color: #61718a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .date { color: #8996a8; font-size: 11px; }
+    #reader { min-width: 0; padding: 28px 32px; }
+    .empty { padding: 65px 24px; text-align: center; color: #8996a8; line-height: 1.9; }
+    #subject { font-size: 23px; line-height: 1.5; overflow-wrap: anywhere; margin: 0 0 20px; }
+    .meta { font-size: 13px; color: #718096; line-height: 1.9; overflow-wrap: anywhere; }
+    .tools { margin: 20px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
+    .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
+    .tools .hint { color: #8996a8; font-size: 12px; }
+    pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+    iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
+    #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; }
+    [hidden] { display: none !important; }
+    @media(max-width: 800px) { header { padding: 18px; } main { grid-template-columns: 1fr; margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #list { max-height: 34vh; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
+  </style>
+</head>
+<body>
+<header>
+  <div class="header-info"><h1>本地邮箱</h1><div class="sub" id="account">正在连接本地服务…</div></div>
+  <button id="refresh" type="button">刷新收件箱</button>
+</header>
+<div id="notice" role="status" hidden></div>
+<main>
+  <aside><div class="list-title" id="count">收件箱</div><div id="list"><div class="empty">正在加载…</div></div></aside>
+  <section id="reader" aria-live="polite"><div class="empty">选择一封邮件，即可查看正文。<br>邮件内容仅供阅读。</div></section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
+function node(tag, className, text) {
+  const el = document.createElement(tag);
+  if (className) el.className = className;
+  if (text !== undefined) el.textContent = text;
+  return el;
+}
+function notice(message) { $('notice').textContent = message; $('notice').hidden = !message; }
+async function api(path, options) {
+  const response = await fetch(path, {cache: 'no-store', ...options});
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
+  return data;
+}
+function renderList(messages) {
+  const signature = JSON.stringify(messages);
+  if (signature === listSignature) return;
+  listSignature = signature;
+  $('list').replaceChildren();
+  if (!messages.length) { $('list').append(node('div', 'empty', state.configured ? (state.refreshing ? '正在读取邮箱…' : '暂无邮件') : '请先填写 config.ini')); return; }
+  for (const message of messages) {
+    const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
+    button.type = 'button'; button.dataset.uid = message.uid;
+    button.append(node('div', 'sender', message.from || '未知发件人'), node('div', 'subject', message.subject || '（无主题）'), node('div', 'date', message.date));
+    button.addEventListener('click', () => openMail(message.uid));
+    $('list').append(button);
+  }
+}
+async function poll() {
+  if (polling) return;
+  polling = true;
+  try {
+    state = await api('/api/messages');
+    $('account').textContent = state.configured ? `${state.account} · ${state.mailbox} · 每 ${state.refresh_interval} 秒刷新 · ${state.refreshing ? '正在刷新…' : (state.last_success ? '上次成功 ' + state.last_success : '等待首次读取')}` : '尚未配置邮箱 · 编辑程序同目录的 config.ini 后重新启动';
+    $('count').textContent = `收件箱 · ${state.total} 封${state.total > state.max_messages ? '（显示最新 ' + state.max_messages + ' 封）' : ''}`;
+    $('refresh').disabled = !state.configured || state.refreshing;
+    $('refresh').textContent = state.refreshing ? '正在刷新…' : '刷新收件箱';
+    notice(!state.configured ? '请在 config.ini 的 [imap] 中填写 server、username、password，并重新启动程序。密码填写邮箱提供的 IMAP 授权码或应用专用密码。' : state.error ? `读取失败：${state.error}。程序会按设置的间隔重试。` : '');
+    renderList(state.messages);
+  } catch (error) { notice('无法连接本地服务，请确认控制台中的程序仍在运行。' + error.message); }
+  finally { polling = false; }
+}
+function safeHtml(html, images = []) {
+  // The template's owner document has no browsing context. Parse the full document there
+  // so head/body attributes survive without loading resources or running mail scripts.
+  const template = document.createElement('template');
+  const mail = template.content.ownerDocument;
+  mail.open(); mail.write(html); mail.close();
+  const allowed = new Set('HTML HEAD BODY TITLE STYLE A ABBR ADDRESS ARTICLE B BDI BDO BLOCKQUOTE BR CAPTION CENTER CODE COL COLGROUP DD DEL DIV DL DT EM FIGCAPTION FIGURE FONT FOOTER H1 H2 H3 H4 H5 H6 HEADER HR I IMG INS LI MAIN MARK OL P PRE S SECTION SMALL SPAN STRIKE STRONG SUB SUP TABLE TBODY TD TFOOT TH THEAD TR U UL WBR'.split(' '));
+  const discard = new Set('SCRIPT IFRAME FRAME FRAMESET OBJECT EMBED SVG MATH FORM INPUT BUTTON TEXTAREA SELECT LINK META BASE TEMPLATE NOSCRIPT'.split(' '));
+  const attributes = new Set('class id title style align valign dir lang width height bgcolor background color face size border bordercolor cellpadding cellspacing colspan rowspan hspace vspace nowrap rules frame start type value media'.split(' '));
+  const dataImage = /^data:image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=\s]+$/i;
+  const contentIds = new Map(), locations = new Map();
+  function decode(value) { try { return decodeURIComponent(value); } catch (_) { return value; } }
+  function cidKey(value) { return decode(value).trim().replace(/^<|>$/g, '').toLowerCase(); }
+  function locationKey(value) { try { return new URL(value, 'https://email.invalid/').href; } catch (_) { return value; } }
+  for (const image of images) {
+    if (!dataImage.test(image.data_url)) continue;
+    if (image.content_id) contentIds.set(cidKey(image.content_id), image.data_url);
+    if (image.location) locations.set(locationKey(image.location), image.data_url);
+  }
+  function imageSource(value) {
+    value = (value || '').trim();
+    if (/^cid:/i.test(value)) return contentIds.get(cidKey(value.slice(4))) || '';
+    const embedded = locations.get(locationKey(value));
+    if (embedded) return embedded;
+    if (dataImage.test(value)) return value;
+    try {
+      const url = new URL(value.startsWith('//') ? 'https:' + value : value);
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+    } catch (_) {}
+    return '';
+  }
+  function cleanDeclarations(style) {
+    const result = mail.createElement('span').style;
+    for (const property of Array.from(style)) {
+      let value = style.getPropertyValue(property);
+      // CSSOM normalizes ordinary declarations. Reject opaque escapes/comments in
+      // custom values and legacy active CSS instead of interpreting them ourselves.
+      if (/^(?:behavior|-moz-binding)$/i.test(property) || /\\|\/\*|expression\s*\(/i.test(value)) continue;
+      // CSS image-set() also accepts bare strings as URLs; keep URL handling to url().
+      if (/(?:image-set|src)\s*\(/i.test(value)) continue;
+      value = value.replace(/\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (_, double, single, bare) => {
+        const source = imageSource(double ?? single ?? bare);
+        return source ? `url("${source}")` : 'none';
+      });
+      result.setProperty(property, value, style.getPropertyPriority(property));
+    }
+    return result.cssText;
+  }
+  function cleanStylesheet(css) {
+    const sheet = new CSSStyleSheet();
+    // Constructed sheets ignore @import and never load external stylesheets.
+    sheet.replaceSync(css);
+    function rules(list) {
+      return Array.from(list, rule => {
+        if (rule.type === CSSRule.STYLE_RULE) {
+          const declarations = cleanDeclarations(rule.style);
+          return declarations ? `${rule.selectorText}{${declarations}}` : '';
+        }
+        if (rule.type === CSSRule.MEDIA_RULE) return `@media ${rule.conditionText}{${rules(rule.cssRules)}}`;
+        if (rule.type === CSSRule.SUPPORTS_RULE) return `@supports ${rule.conditionText}{${rules(rule.cssRules)}}`;
+        return '';
+      }).join('\n');
+    }
+    // Style elements are serialized as raw text; a CSS string must not close the tag.
+    return rules(sheet.cssRules).replace(/</g, '\\3c ');
+  }
+  function cleanAttributes(element) {
+    for (const attr of Array.from(element.attributes)) {
+      if (!attributes.has(attr.name)) element.removeAttribute(attr.name);
+    }
+    if (element.hasAttribute('style')) {
+      const css = cleanDeclarations(element.style);
+      if (css) element.setAttribute('style', css);
+      else element.removeAttribute('style');
+    }
+    if (element.hasAttribute('background')) {
+      const source = imageSource(element.getAttribute('background'));
+      if (source) element.setAttribute('background', source);
+      else element.removeAttribute('background');
+    }
+  }
+  function clean(parent) {
+    for (const child of Array.from(parent.childNodes)) {
+      if (child.nodeType === Node.COMMENT_NODE) { child.remove(); continue; }
+      if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      if (discard.has(child.tagName)) { child.remove(); continue; }
+      if (child.tagName === 'IMG') {
+        const source = imageSource(child.getAttribute('src'));
+        const alt = child.getAttribute('alt') || '邮件图片';
+        if (!source) { child.replaceWith(document.createTextNode(`[图片：${alt}]`)); continue; }
+        cleanAttributes(child);
+        child.setAttribute('src', source);
+        child.setAttribute('alt', alt);
+        child.setAttribute('referrerpolicy', 'no-referrer');
+        child.setAttribute('decoding', 'async');
+        continue;
+      }
+      if (child.tagName === 'STYLE') child.textContent = cleanStylesheet(child.textContent);
+      else clean(child);
+      cleanAttributes(child);
+      if (!allowed.has(child.tagName)) child.replaceWith(...child.childNodes);
+    }
+  }
+  clean(mail);
+  // These policies precede mail styles. Layout otherwise uses the author's HTML/CSS
+  // and browser defaults, including table spacing, image dimensions and body margins.
+  const policy = mail.createElement('meta');
+  policy.httpEquiv = 'Content-Security-Policy';
+  policy.content = "default-src 'none'; img-src data: http: https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+  const charset = mail.createElement('meta'); charset.setAttribute('charset', 'utf-8');
+  const referrer = mail.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer';
+  mail.head.prepend(charset, policy, referrer);
+  return '<!doctype html>' + mail.documentElement.outerHTML;
+}
+function showMessage(message) {
+  $('reader').replaceChildren();
+  const heading = node('h2', '', message.subject || '（无主题）'); heading.id = 'subject';
+  const metadata = node('div', 'meta');
+  for (const text of [`发件人：${message.from}`, `收件人：${message.to}`, `时间：${message.date}`]) metadata.append(node('div', '', text));
+  const tools = node('div', 'tools'), content = node('div');
+  const plain = node('button', '', '纯文本'), html = node('button', '', 'HTML 正文');
+  plain.type = html.type = 'button';
+  plain.hidden = !message.text; html.hidden = !message.html;
+  function view(mode) {
+    content.replaceChildren();
+    plain.classList.toggle('active', mode === 'text'); html.classList.toggle('active', mode === 'html');
+    if (mode === 'html') {
+      const frame = document.createElement('iframe');
+      frame.title = '邮件 HTML 正文'; frame.setAttribute('sandbox', ''); frame.referrerPolicy = 'no-referrer';
+      frame.srcdoc = safeHtml(message.html, message.images); content.append(frame);
+    } else content.append(node('pre', '', message.text || '这封邮件没有可显示的文字正文。'));
+  }
+  plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
+  tools.append(plain, html, node('span', 'hint', '只读 · HTML 模式显示图片（含外链）'));
+  $('reader').append(heading, metadata, tools, content);
+  if (message.attachments.length) { const attachments = node('div', '', '附件（仅列出名称）：' + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
+  view(message.text ? 'text' : message.html ? 'html' : 'text');
+}
+async function openMail(uid) {
+  selected = uid;
+  const version = ++selectionVersion;
+  document.querySelectorAll('.mail').forEach(button => button.classList.toggle('selected', button.dataset.uid === uid));
+  $('reader').replaceChildren(node('div', 'empty', '正在读取邮件正文…'));
+  try {
+    const message = await api('/api/message/' + encodeURIComponent(uid));
+    if (version !== selectionVersion) return;
+    showMessage(message);
+  } catch (error) { if (version === selectionVersion) $('reader').replaceChildren(node('div', 'empty', '读取失败：' + error.message)); }
+}
+$('refresh').addEventListener('click', async () => {
+  $('refresh').disabled = true;
+  try { await api('/api/refresh', {method: 'POST'}); await poll(); }
+  catch (error) { notice(error.message); $('refresh').disabled = false; }
+});
+poll(); setInterval(poll, 2000);
+</script>
+</body>
+</html>

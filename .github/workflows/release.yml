@@ -1,0 +1,93 @@
+name: 发布正式版本
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: 校验正式版本标签
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      valid: ${{ steps.version.outputs.valid }}
+    steps:
+      - name: 只接受无前导零的 v主版本.次版本.修订号
+        id: version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          if [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo 'valid=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'valid=false' >> "$GITHUB_OUTPUT"
+            echo "跳过非正式版本标签：$RELEASE_TAG"
+          fi
+
+  build:
+    name: 编译并测试发布程序
+    needs: validate
+    if: needs.validate.outputs.valid == 'true'
+    uses: ./.github/workflows/build.yml
+
+  release:
+    name: 打包并更新 GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+    steps:
+      - name: 检出完整历史和标签
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: 下载已通过测试的编译产物
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: email-reader-otg-windows-x64
+          path: portable
+
+      - name: 根据版本历史生成 Changelog
+        run: >-
+          python .github/scripts/generate_changelog.py
+          --tag "$RELEASE_TAG"
+          --repository "$GITHUB_REPOSITORY"
+          --server-url "$GITHUB_SERVER_URL"
+          --output portable/CHANGELOG.md
+
+      - name: 打包 Windows x64 便携版
+        working-directory: portable
+        run: >-
+          python -m zipfile -c "../email-reader-otg-${RELEASE_TAG}-windows-x64.zip"
+          email.exe web config.ini licenses README.md CHANGELOG.md
+
+      - name: 创建或更新版本说明和附件
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "$RELEASE_TAG" --notes-file portable/CHANGELOG.md
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "$RELEASE_TAG" --notes-file portable/CHANGELOG.md
+          fi
+          gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+            "email-reader-otg-${RELEASE_TAG}-windows-x64.zip" --clobber

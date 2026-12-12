@@ -1,0 +1,403 @@
+"""Exercise the compiled application and libcurl against a disposable local IMAP server."""
+import argparse
+import base64
+import concurrent.futures
+import email.policy
+from email.message import EmailMessage
+from email.header import Header
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import socketserver
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+import zlib
+
+ROOT = Path(__file__).resolve().parents[1]
+TEST_PASSWORD = 'test pass:#=;"\\end'
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+def sample_image():
+    def chunk(kind, data):
+        return struct.pack('!I', len(data)) + kind + data + struct.pack('!I', zlib.crc32(kind + data) & 0xffffffff)
+    width, height = 240, 64
+    row = b'\x00' + b'\x24\x69\xb4' * 80 + b'\x45\xb0\x88' * 80 + b'\xf0\xb4\x4c' * 80
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('!2I5B', width, height, 8, 2, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(row * height)) + chunk(b'IEND', b''))
+
+
+PNG_BYTES = sample_image()
+
+
+def sample_message(remote_image_url='https://tracking.invalid/pixel'):
+    message = EmailMessage(policy=email.policy.SMTP)
+    message['From'] = '示例发件人 <sender@example.test>'
+    message['To'] = 'reader@example.test'
+    message['Subject'] = '中文测试：欢迎使用本地邮箱'
+    message['Date'] = 'Fri, 11 Dec 2026 10:00:00 +0800'
+    message.set_content('你好，这是纯文本正文。\n第二行：自动刷新可用。', charset='utf-8', cte='base64')
+    message.add_alternative('<h2>你好，HTML 邮件</h2><p>这是网页正文。</p>'
+                            '<p>内嵌图片（CID）：<br><img src="cid:preview%%40email.test" alt="CID 内嵌图片" onerror="window.top.mailScriptExecuted=true"></p>'
+                            '<p>内嵌图片（Content-Location）：<br><img src="images/logo.png" alt="位置引用图片"></p>'
+                            '<p>原始二进制图片：<br><img src="cid:binary@email.test" alt="二进制图片"></p>'
+                            '<p>外链图片：<br><img src="%s" alt="外链图片"></p>'
+                            '<script>window.top.mailScriptExecuted = true</script>'
+                            '<a href="https://example.test">链接文字</a>' % remote_image_url,
+                            subtype='html', charset='utf-8', cte='quoted-printable')
+    html = message.get_payload()[1]
+    html.add_related(PNG_BYTES, maintype='image', subtype='png', cid='<preview@email.test>', filename='inline.png', disposition='inline')
+    html.add_related(PNG_BYTES, maintype='image', subtype='png', filename='logo.png', disposition='inline', cte='quoted-printable')
+    html.get_payload()[-1]['Content-Location'] = 'images/logo.png'
+    binary_placeholder = b'EMAIL_BINARY_IMAGE_PLACEHOLDER'
+    html.add_related(binary_placeholder, maintype='image', subtype='png', cid='<binary@email.test>', disposition='inline', cte='binary')
+    message.add_attachment(b'not downloaded by the browser', maintype='application', subtype='octet-stream', filename='example.txt')
+    # The SMTP generator normalizes line endings even in binary MIME parts.
+    return message.as_bytes().replace(binary_placeholder, PNG_BYTES)
+
+
+class MailState:
+    def __init__(self, remote_image_url='https://tracking.invalid/pixel'):
+        self.lock = threading.Lock()
+        self.messages = {101: sample_message(remote_image_url)}
+        self.commands = []
+        self.searches = 0
+        self.fail_login = False
+        self.seen = set()
+        self.fetch_chunk_size = 0
+        self.fail_fetch_completion = False
+        self.reported_sizes = {}
+
+
+class MockImap(socketserver.StreamRequestHandler):
+    def send(self, data):
+        self.wfile.write(data if isinstance(data, bytes) else data.encode('ascii'))
+        self.wfile.flush()
+
+    def handle(self):
+        state = self.server.state
+        self.request.settimeout(10)
+        self.send('* OK local integration-test IMAP\r\n')
+        try:
+            while True:
+                raw = self.rfile.readline(65536)
+                if not raw:
+                    break
+                line = raw.decode('utf-8').rstrip('\r\n')
+                tag, command = line.split(' ', 1)
+                upper = command.upper()
+                with state.lock:
+                    if not upper.startswith('LOGIN '):
+                        state.commands.append(command)
+                if upper == 'CAPABILITY':
+                    self.send('* CAPABILITY IMAP4rev1 UIDPLUS\r\n' + tag + ' OK CAPABILITY completed\r\n')
+                elif upper.startswith('LOGIN '):
+                    parts = shlex.split(command)
+                    if len(parts) != 3 or parts[1] != 'reader@example.test' or parts[2] != TEST_PASSWORD or state.fail_login:
+                        self.send(tag + ' NO [AUTHENTICATIONFAILED] Invalid credentials\r\n')
+                    else:
+                        self.send(tag + ' OK LOGIN completed\r\n')
+                elif upper.startswith(('SELECT ', 'EXAMINE ')):
+                    with state.lock:
+                        count = len(state.messages)
+                    self.send('* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* OK [UIDVALIDITY 42] Stable UIDs\r\n%s OK [READ-WRITE] SELECT completed\r\n' % (count, tag))
+                elif upper == 'UID SEARCH ALL':
+                    with state.lock:
+                        state.searches += 1
+                        ids = sorted(state.messages)
+                    self.send('* SEARCH' + ''.join(' ' + str(uid) for uid in ids) + '\r\n' + tag + ' OK SEARCH completed\r\n')
+                elif upper.startswith('UID FETCH '):
+                    fields = command.split(' ', 3)
+                    wanted = {int(uid) for uid in fields[2].split(',')}
+                    with state.lock:
+                        messages = sorted(state.messages.items())
+                        chunk_size = state.fetch_chunk_size
+                        fail_completion = state.fail_fetch_completion and 'BODY.PEEK[' in upper
+                    response = []
+                    for sequence, (uid, message) in enumerate(messages, 1):
+                        if uid not in wanted:
+                            continue
+                        with state.lock:
+                            if 'BODY[' in upper and 'BODY.PEEK[' not in upper:
+                                state.seen.add(uid)
+                            flags = '\\Seen' if uid in state.seen else ''
+                            reported_size = state.reported_sizes.get(uid, len(message))
+                        if 'BODY.PEEK[HEADER.FIELDS' in upper:
+                            literal = message.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n'
+                            body_name = 'BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)]'
+                        elif 'BODY.PEEK[]' in upper:
+                            literal = message
+                            body_name = 'BODY[]'
+                        else:
+                            response.append(('* %d FETCH (RFC822.SIZE %d UID %d)\r\n' % (sequence, reported_size, uid)).encode('ascii'))
+                            continue
+                        # UID after the literal tests metadata parsing independently of field order.
+                        response.append(('* %d FETCH (FLAGS (%s) RFC822.SIZE %d %s {%d}\r\n' % (sequence, flags, reported_size, body_name, len(literal))).encode('ascii'))
+                        response.append(literal)
+                        response.append((' UID %d)\r\n' % uid).encode('ascii'))
+                    response.append((tag + (' NO FETCH rejected\r\n' if fail_completion else ' OK FETCH completed\r\n')).encode('ascii'))
+                    payload = b''.join(response)
+                    for offset in range(0, len(payload), chunk_size or len(payload)):
+                        self.send(payload[offset:offset + chunk_size] if chunk_size else payload)
+                        if chunk_size:
+                            time.sleep(0.003)
+                elif upper == 'NOOP':
+                    self.send(tag + ' OK NOOP completed\r\n')
+                elif upper == 'LOGOUT':
+                    self.send('* BYE closing\r\n' + tag + ' OK LOGOUT completed\r\n')
+                    break
+                else:
+                    self.send(tag + ' BAD Unsupported test command\r\n')
+        except (OSError, ValueError):
+            pass
+
+
+class ImapServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def unused_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+def request(port, path='/api/messages', method='GET', headers=None):
+    data = b'' if method == 'POST' else None
+    req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path), data=data, method=method, headers=headers or {})
+    try:
+        response = OPENER.open(req, timeout=12)
+    except urllib.error.HTTPError as error:
+        response = error
+    with response:
+        body = response.read().decode('utf-8')
+        return response.status, json.loads(body) if 'json' in response.headers.get('Content-Type', '') else body
+
+
+def until(callback, description, timeout=20):
+    deadline = time.monotonic() + timeout
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            value = callback()
+            if value:
+                return value
+        except (OSError, ValueError, urllib.error.URLError) as error:
+            last_error = error
+        time.sleep(0.1)
+    raise AssertionError('Timed out: %s; %s' % (description, last_error))
+
+
+def write_config(path, imap_port, http_port, configured=True):
+    text = '''[imap]
+server = %s
+port = %d
+username = %s
+password = %s
+security = none
+mailbox = INBOX
+refresh_interval = 1
+max_messages = 2
+max_message_mb = 1
+timeout = 5
+[http]
+port = %d
+open_browser = false
+''' % ('127.0.0.1' if configured else '', imap_port, 'reader@example.test' if configured else '', TEST_PASSWORD if configured else '', http_port)
+    path.write_text(text, encoding='utf-8-sig')
+
+
+def find_executable(value=None):
+    if value:
+        path = Path(value).resolve()
+        if not path.is_file():
+            raise FileNotFoundError('Application not found: %s' % path)
+        return path
+    name = 'email.exe' if os.name == 'nt' else 'email'
+    for directory in (ROOT / 'build' / 'Release', ROOT / 'build', ROOT):
+        if (directory / name).is_file():
+            return directory / name
+    raise FileNotFoundError('Build with CMake first, or pass --exe /path/to/email')
+
+
+def launch(executable, config, directory, output):
+    options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {}
+    return subprocess.Popen([str(executable), '--config', str(config), '--no-browser'], cwd=str(directory),
+                            stdout=output, stderr=subprocess.STDOUT, **options)
+
+
+def stop(process):
+    if process.poll() is None:
+        try:
+            process.send_signal(signal.CTRL_BREAK_EVENT if os.name == 'nt' else signal.SIGTERM)
+            process.wait(timeout=10)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+def run(executable):
+    state = MailState()
+    with ImapServer(('127.0.0.1', 0), MockImap) as imap, tempfile.TemporaryDirectory(prefix='email-integration-') as temp:
+        imap.state = state
+        thread = threading.Thread(target=imap.serve_forever, daemon=True)
+        thread.start()
+        temp = Path(temp)
+        http_port = unused_port()
+        config = temp / '邮箱配置.ini'
+        write_config(config, imap.server_address[1], http_port)
+        log_path = temp / 'server.log'
+        with log_path.open('wb') as output:
+            process = launch(executable, config, temp, output)
+            try:
+                def loaded():
+                    code, data = request(http_port)
+                    return data if code == 200 and data.get('last_success') and len(data['messages']) == 1 else None
+                data = until(loaded, 'initial IMAP refresh')
+                assert data['messages'][0]['subject'] == '中文测试：欢迎使用本地邮箱', data
+                assert data['messages'][0]['from'].startswith('示例发件人'), data
+                assert data['messages'][0]['uid'] == '101'
+                print('PASS: config from arbitrary working directory; special password; UTF-8 BOM; Chinese headers')
+
+                status, message = request(http_port, '/api/message/101')
+                assert status == 200, message
+                assert '你好，这是纯文本正文。' in message['text'], message
+                assert '这是网页正文' in message['html'], message
+                assert message['attachments'] == ['example.txt'], message
+                assert len(message['images']) == 3, message
+                assert [item['content_id'] for item in message['images']] == ['preview@email.test', '', 'binary@email.test']
+                assert message['images'][1]['location'] == 'images/logo.png'
+                for image in message['images']:
+                    assert image['data_url'].startswith('data:image/png;base64,')
+                    assert base64.b64decode(image['data_url'].split(',', 1)[1], validate=True) == PNG_BYTES
+                assert not state.seen
+                print('PASS: MIME multipart, CID/Content-Location images, Base64/quoted-printable/binary image bytes, attachment names and BODY.PEEK')
+
+                status, html = request(http_port, '/')
+                assert status == 200 and '本地邮箱' in html and 'iframe' in html
+                assert TEST_PASSWORD not in html and TEST_PASSWORD not in json.dumps(data)
+                assert request(http_port, '/config.ini')[0] == 404
+                assert request(http_port, '/api/refresh', 'POST', {'Origin': 'https://evil.invalid'})[0] == 403
+                connection = http.client.HTTPConnection('127.0.0.1', http_port)
+                connection.request('GET', '/api/messages', headers={'Host': 'evil.invalid'})
+                assert connection.getresponse().status == 403
+                connection.close()
+                print('PASS: HTTP page, no config download, password absent from API, Host and Origin checks')
+
+                gbk = ('From: legacy@example.test\r\nTo: reader@example.test\r\nSubject: ' + Header('旧编码邮件', 'gb2312').encode() + '\r\nContent-Type: text/plain; charset=gbk\r\nContent-Transfer-Encoding: base64\r\n\r\n').encode('ascii') + base64.b64encode('这是 GBK 正文。'.encode('gbk')) + b'\r\n'
+                with state.lock:
+                    state.messages[202] = gbk
+                until(lambda: request(http_port)[1]['total'] == 2, 'automatic interval refresh')
+                status, message = request(http_port, '/api/message/202')
+                assert status == 200 and message['subject'] == '旧编码邮件' and '这是 GBK 正文。' in message['text'], message
+                print('PASS: automatic refresh and GB2312/GBK decoding')
+
+                with state.lock:
+                    state.fetch_chunk_size = 97
+                try:
+                    status, message = request(http_port, '/api/message/101')
+                    assert status == 200, message
+                    assert all(base64.b64decode(image['data_url'].split(',', 1)[1]) == PNG_BYTES for image in message['images'])
+                    assert request(http_port, '/api/message/202')[0] == 200
+                finally:
+                    with state.lock:
+                        state.fetch_chunk_size = 0
+                print('PASS: coalesced and fragmented FETCH responses, including UID after the literal')
+
+                with state.lock:
+                    state.fail_fetch_completion = True
+                try:
+                    assert request(http_port, '/api/message/202')[0] == 502
+                finally:
+                    with state.lock:
+                        state.fail_fetch_completion = False
+                assert request(http_port, '/api/message/202')[0] == 200
+                print('PASS: failed FETCH completion is reported even after a complete literal')
+
+                with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                    results = list(pool.map(lambda _: request(http_port, '/api/message/101'), range(4)))
+                assert all(status == 200 for status, _ in results)
+                print('PASS: concurrent libcurl requests complete independently')
+
+                with state.lock:
+                    state.messages[303] = b'From: a@example.test\r\nSubject: too big\r\n\r\n' + b'x' * (1024 * 1024 + 1)
+                assert request(http_port, '/api/refresh', 'POST')[0] == 202
+                until(lambda: request(http_port)[1]['total'] == 3, 'manual refresh')
+                data = request(http_port)[1]
+                assert [item['uid'] for item in data['messages']] == ['303', '202'], data
+                assert request(http_port, '/api/message/303')[0] == 502
+                assert request(http_port, '/api/message/999')[0] == 502
+                print('PASS: manual refresh, newest-N limit, oversized body and deleted-message errors')
+
+                with state.lock:
+                    state.messages[404] = b'From: a@example.test\r\nSubject: underreported size\r\n\r\n' + b'x' * (1024 * 1024 + 131072)
+                    state.reported_sizes[404] = 128
+                try:
+                    status, error = request(http_port, '/api/message/404')
+                    assert status == 502 and 'size limit' in error['error'], error
+                finally:
+                    with state.lock:
+                        del state.messages[404]
+                        del state.reported_sizes[404]
+                print('PASS: streaming response limit also rejects underreported message sizes')
+
+                with state.lock:
+                    state.fail_login = True
+                request(http_port, '/api/refresh', 'POST')
+                until(lambda: 'login failed' in request(http_port)[1]['error'], 'login error surfaced')
+                assert len(request(http_port)[1]['messages']) == 2
+                with state.lock:
+                    state.fail_login = False
+                    state.messages.clear()
+                until(lambda: request(http_port)[1]['last_success'] and not request(http_port)[1]['error'] and request(http_port)[1]['total'] == 0, 'automatic recovery into empty inbox')
+                assert not state.seen
+                print('PASS: login failure, retained list on error, automatic recovery, empty inbox')
+            finally:
+                stop(process)
+                if sys.exc_info()[0] is not None:
+                    print(log_path.read_text(encoding='utf-8', errors='replace'))
+                    imap.shutdown()
+        log = log_path.read_text(encoding='utf-8', errors='replace')
+        assert TEST_PASSWORD not in log
+        assert 'Server: http://localhost:%d' % http_port in log
+        assert 'Stopping server...' in log and process.returncode == 0, log
+        print('PASS: console address, password redaction and graceful signal shutdown')
+
+        write_config(config, imap.server_address[1], http_port, configured=False)
+        with log_path.open('wb') as output:
+            process = launch(executable, config, temp, output)
+            try:
+                data = until(lambda: request(http_port)[1], 'unconfigured page')
+                assert data['configured'] is False
+                assert request(http_port, '/')[0] == 200
+                assert request(http_port, '/api/refresh', 'POST')[0] == 503
+            finally:
+                stop(process)
+        print('PASS: missing credentials still serve the setup page')
+
+        write_config(config, imap.server_address[1], http_port)
+        config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')
+        invalid = subprocess.run([str(executable), '--config', str(config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and b'refresh_interval' in invalid.stdout
+        print('PASS: invalid configuration rejected with a useful message')
+        imap.shutdown()
+    print('ALL INTEGRATION CHECKS PASSED')
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--exe', help='Path to the application built by CMake')
+    run(find_executable(parser.parse_args().exe))

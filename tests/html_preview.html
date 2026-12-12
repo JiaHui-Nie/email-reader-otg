@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>HTML 邮件预览回归测试</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 24px; background: #f3f5f8; }
+  iframe.sample { display: block; width: 720px; height: 360px; border: 1px solid #aaa; background: white; }
+  pre { white-space: pre-wrap; }
+</style>
+<h1>HTML 邮件预览回归测试</h1>
+<pre id="results" data-status="running">正在验证…</pre>
+<h2>原始 HTML</h2><div id="original"></div>
+<h2>清理后的预览</h2><div id="preview"></div>
+<iframe id="app" src="../web/index.html" hidden></iframe>
+<script>
+'use strict';
+const appFrame = document.getElementById('app');
+const results = document.getElementById('results');
+const lines = [];
+function check(condition, description) {
+  if (!condition) throw new Error(description);
+  lines.push('PASS: ' + description);
+}
+function render(html, parent) {
+  return new Promise(resolve => {
+    const frame = document.createElement('iframe');
+    frame.className = 'sample';
+    // Only test frames allow same-origin so the harness can inspect computed styles.
+    // Mail scripts remain disabled; the production frame is checked separately below.
+    frame.setAttribute('sandbox', 'allow-same-origin');
+    frame.onload = () => resolve(frame.contentDocument);
+    frame.srcdoc = html;
+    parent.append(frame);
+  });
+}
+appFrame.addEventListener('load', async () => {
+  try {
+    const app = appFrame.contentWindow;
+    const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=';
+    const images = [{content_id: 'logo@email.test', location: 'images/logo.png', data_url: pixel}];
+    const source = `<!doctype html><html lang="zh-CN" dir="ltr" class="email"><head>
+      <style>
+        body { margin: 0; font: 18px/1.5 Georgia, serif; color: #123456; }
+        .card { width: 600px; border-collapse: separate; border-spacing: 7px; }
+        #headline { color: #0055aa !important; letter-spacing: 2px; }
+        .banner { background-image: url("cid:logo%40email.test"); background-repeat: repeat-x; }
+        @media (max-width: 750px) { .responsive { font-size: 19px; } }
+        @supports (display: grid) { .grid { display: grid; gap: 9px; } }
+      </style><style media="print">body { color: red; }</style>
+      </head><body bgcolor="#eef3fa" style="padding: 12px" background="images/logo.png">
+      <table id="table" class="card" width="600" cellpadding="0" cellspacing="7" border="0" align="center">
+        <tr><td id="cell" bgcolor="#ffffff" valign="top" style="padding: 24px; border: 2px solid #ddeeff">
+          <h2 id="headline" style="font-size: 28px; margin: 0 0 10px; color: red">邮件原始排版</h2>
+          <p id="responsive" class="responsive" style="margin: 0">字体、颜色、行距和响应式样式</p>
+          <div id="banner" class="banner" style="height: 20px"></div>
+          <img id="hero" class="logo" src="cid:logo%40email.test" width="120" height="20" style="display: block; border: 3px solid #abcdef" alt="内嵌图片">
+          <img id="spacer" src="images/logo.png" width="0" height="0" alt="间隔图片">
+          <font id="legacy" face="Courier New" size="4" color="#aa3300">旧式字体属性</font>
+          <div id="grid" class="grid"><span>一</span><span>二</span></div>
+        </td></tr><tr><td id="zero">单元格默认留白</td></tr>
+      </table></body></html>`;
+    const reference = source.replaceAll('cid:logo%40email.test', pixel).replaceAll('images/logo.png', pixel);
+    const sanitized = app.safeHtml(source, images);
+    const [original, preview] = await Promise.all([
+      render(reference, document.getElementById('original')),
+      render(sanitized, document.getElementById('preview'))
+    ]);
+    const properties = ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'color', 'backgroundColor',
+      'backgroundImage', 'width', 'height', 'display', 'padding', 'margin', 'border', 'borderSpacing',
+      'borderCollapse', 'letterSpacing', 'verticalAlign', 'gap'];
+    for (const selector of ['html', 'body', '#table', '#cell', '#headline', '#responsive', '#banner', '#hero', '#spacer', '#legacy', '#grid', '#zero']) {
+      const before = original.defaultView.getComputedStyle(original.querySelector(selector));
+      const after = preview.defaultView.getComputedStyle(preview.querySelector(selector));
+      for (const property of properties) {
+        if (before[property] !== after[property]) throw new Error(`${selector} ${property}: ${before[property]} != ${after[property]}`);
+      }
+    }
+    check(true, '原始 HTML 与预览的字体、背景、表格、图片尺寸和间距一致');
+    check(preview.documentElement.lang === 'zh-CN' && preview.documentElement.className === 'email', 'HTML 根节点属性得到保留');
+    check(preview.defaultView.getComputedStyle(preview.getElementById('responsive')).fontSize === '19px', '@media 响应式样式生效');
+    check(preview.defaultView.getComputedStyle(preview.getElementById('grid')).display === 'grid', '@supports 样式生效');
+    check(preview.getElementById('hero').naturalWidth === 1 && preview.getElementById('spacer').width === 0, 'CID / Content-Location 图片加载且零尺寸得到保留');
+    const fragment = app.safeHtml('<p style="font-size:21px;color:#224466">无文档外壳的邮件</p>');
+    check(fragment.includes('font-size: 21px') && fragment.includes('无文档外壳的邮件'), 'HTML 片段也保留内联样式');
+
+    const malicious = '<html><head><base href="/forbidden/base"><meta http-equiv="refresh" content="0;url=/forbidden/meta">'
+      + '<link rel="stylesheet" href="/forbidden/sheet"><style>@import "/forbidden/import";'
+      + '@font-face{font-family:bad;src:url(/forbidden/font)}'
+      + '.bad{background-image:url(javascript:alert(1));cursor:url(file:///forbidden),auto}'
+      + '.bad2{background-image:url(data:image/svg+xml;base64,PHN2Zy8+)}'
+      + '.bad3{background-image:image-set("/forbidden/image-set" 1x)}'
+      + '</style></head><body onload="parent.mailScriptExecuted=true">'
+      + '<scr' + 'ipt>parent.mailScriptExecuted=true</scr' + 'ipt>'
+      + '<iframe src="/forbidden/frame"></iframe><object data="/forbidden/object"></object>'
+      + '<form action="/forbidden/form"><input autofocus></form><svg onload="alert(1)"></svg>'
+      + '<img src="/forbidden/image" onerror="parent.mailScriptExecuted=true">'
+      + '<img src="javascript:alert(1)"><img src="data:image/svg+xml;base64,PHN2Zy8+">'
+      + '<div background="javascript:alert(1)" style="background:url(file:///forbidden)">文字</div>'
+      + '<a href="javascript:alert(1)" onclick="alert(1)">链接文字</a></body></html>';
+    const cleaned = app.safeHtml(malicious);
+    const inert = document.createElement('template'); inert.innerHTML = cleaned;
+    check(!inert.content.querySelector('script,iframe,object,form,input,svg,base,link'), '活动标签和外部样式表得到移除');
+    check(!Array.from(inert.content.querySelectorAll('*')).some(el => Array.from(el.attributes).some(a => /^on/i.test(a.name))), '事件属性得到移除');
+    check(!/javascript:|file:|image\/svg|@import|@font-face|\/forbidden\//i.test(cleaned), 'CSS 与图片地址过滤，清理阶段未保留不支持的资源');
+    const policy = inert.content.querySelector('meta[http-equiv]');
+    check(policy.content.includes("default-src 'none'") && policy.content.includes("form-action 'none'"), '预览内容安全策略仍然限制脚本、表单和资源');
+    app.showMessage({subject: 'test', from: '', to: '', date: '', text: '', html: source, images, attachments: []});
+    const production = app.document.querySelector('#reader iframe');
+    check(production.getAttribute('sandbox') === '' && production.referrerPolicy === 'no-referrer', '实际阅读界面保留完整 iframe 沙箱和 Referrer 限制');
+    check(!app.mailScriptExecuted && !window.mailScriptExecuted, '清理过程中未执行邮件脚本');
+    const requests = await (await fetch('/test-requests')).json();
+    check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
+    results.dataset.status = 'passed';
+  } catch (error) {
+    lines.push('FAIL: ' + error.stack);
+    results.dataset.status = 'failed';
+  }
+  results.textContent = lines.join('\n');
+});
+</script>
+</html>

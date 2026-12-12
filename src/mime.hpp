@@ -1,0 +1,265 @@
+#pragma once
+#include "common.hpp"
+#ifndef _WIN32
+#include <cerrno>
+#include <iconv.h>
+#endif
+
+namespace mailapp {
+using Headers = std::map<std::string, std::string>;
+
+inline std::pair<std::string, std::string> splitMessage(const std::string& raw) {
+    auto end = raw.find("\r\n\r\n");
+    if (end != std::string::npos) return {raw.substr(0, end), raw.substr(end + 4)};
+    end = raw.find("\n\n");
+    if (end != std::string::npos) return {raw.substr(0, end), raw.substr(end + 2)};
+    return {raw, ""};
+}
+inline Headers parseHeaders(const std::string& raw) {
+    Headers headers;
+    std::istringstream in(raw);
+    std::string line, current;
+    while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.empty()) break;
+        if ((line[0] == ' ' || line[0] == '\t') && !current.empty()) {
+            headers[current] += " " + trim(line);
+        } else {
+            auto colon = line.find(':');
+            if (colon == std::string::npos) { current.clear(); continue; }
+            current = lower(trim(line.substr(0, colon)));
+            auto value = trim(line.substr(colon + 1));
+            if (headers.count(current)) headers[current] += ", " + value;
+            else headers[current] = value;
+        }
+    }
+    return headers;
+}
+inline std::string header(const Headers& h, const std::string& key) {
+    auto it = h.find(key);
+    return it == h.end() ? "" : it->second;
+}
+inline int hexDigit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+inline std::string decodeQuotedPrintable(const std::string& s, bool encodedWord = false) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (encodedWord && s[i] == '_') { out += ' '; continue; }
+        if (s[i] == '=') {
+            if (!encodedWord && i + 1 < s.size() && s[i + 1] == '\n') { ++i; continue; }
+            if (!encodedWord && i + 2 < s.size() && s.substr(i + 1, 2) == "\r\n") { i += 2; continue; }
+            if (i + 2 < s.size() && hexDigit(s[i + 1]) >= 0 && hexDigit(s[i + 2]) >= 0) {
+                out += static_cast<char>((hexDigit(s[i + 1]) << 4) | hexDigit(s[i + 2]));
+                i += 2;
+                continue;
+            }
+        }
+        out += s[i];
+    }
+    return out;
+}
+inline std::string decodeBase64(const std::string& s) {
+    static const std::string alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    unsigned accumulator = 0;
+    int bits = 0;
+    for (unsigned char c : s) {
+        if (c == '=') break;
+        auto n = alphabet.find(c);
+        if (n == std::string::npos) continue;
+        accumulator = (accumulator << 6) | static_cast<unsigned>(n);
+        bits += 6;
+        if (bits >= 8) { bits -= 8; out += static_cast<char>((accumulator >> bits) & 0xff); }
+    }
+    return out;
+}
+inline std::string encodeBase64(const std::string& bytes) {
+    static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve((bytes.size() + 2) / 3 * 4);
+    for (std::size_t i = 0; i < bytes.size(); i += 3) {
+        auto a = static_cast<unsigned char>(bytes[i]);
+        auto b = i + 1 < bytes.size() ? static_cast<unsigned char>(bytes[i + 1]) : 0;
+        auto c = i + 2 < bytes.size() ? static_cast<unsigned char>(bytes[i + 2]) : 0;
+        out += alphabet[a >> 2];
+        out += alphabet[((a & 3) << 4) | (b >> 4)];
+        out += i + 1 < bytes.size() ? alphabet[((b & 15) << 2) | (c >> 6)] : '=';
+        out += i + 2 < bytes.size() ? alphabet[c & 63] : '=';
+    }
+    return out;
+}
+inline std::string toUtf8(const std::string& bytes, std::string charset) {
+    if (bytes.empty()) return "";
+    charset = lower(trim(charset));
+#ifdef _WIN32
+    UINT codepage = CP_UTF8;
+    static const std::map<std::string, UINT> pages = {
+        {"utf-8", CP_UTF8}, {"utf8", CP_UTF8}, {"us-ascii", 20127}, {"ascii", 20127},
+        {"gb18030", 54936}, {"gbk", 936}, {"gb2312", 936}, {"gb_2312-80", 936},
+        {"big5", 950}, {"shift_jis", 932}, {"shift-jis", 932}, {"iso-2022-jp", 50220},
+        {"euc-jp", 51932}, {"euc-kr", 51949}, {"koi8-r", 20866}, {"latin1", 28591},
+        {"iso-8859-1", 28591}, {"iso-8859-2", 28592}, {"iso-8859-15", 28605},
+        {"windows-1250", 1250}, {"windows-1251", 1251}, {"windows-1252", 1252},
+        {"windows-1253", 1253}, {"windows-1254", 1254}, {"windows-1255", 1255},
+        {"windows-1256", 1256}, {"windows-1257", 1257}, {"windows-1258", 1258}
+    };
+    auto it = pages.find(charset);
+    if (it != pages.end()) codepage = it->second;
+    if (charset == "utf-16" || charset == "utf-16le" || charset == "utf-16be") {
+        bool big = charset == "utf-16be";
+        std::size_t offset = 0;
+        if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xfe && static_cast<unsigned char>(bytes[1]) == 0xff) { big = true; offset = 2; }
+        else if (bytes.size() >= 2 && static_cast<unsigned char>(bytes[0]) == 0xff && static_cast<unsigned char>(bytes[1]) == 0xfe) { big = false; offset = 2; }
+        std::wstring wide;
+        for (std::size_t i = offset; i + 1 < bytes.size(); i += 2) {
+            auto a = static_cast<unsigned char>(bytes[i]), b = static_cast<unsigned char>(bytes[i + 1]);
+            wide += static_cast<wchar_t>(big ? (a << 8) | b : (b << 8) | a);
+        }
+        auto size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), nullptr, 0, nullptr, nullptr);
+        std::string out(size, '\0');
+        if (size) WideCharToMultiByte(CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()), out.data(), size, nullptr, nullptr);
+        return out;
+    }
+    auto flags = codepage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
+    auto count = MultiByteToWideChar(codepage, flags, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (!count) {
+        // Missing/incorrect MIME charsets occur in older messages; preserve them using the local ANSI page.
+        codepage = CP_ACP;
+        count = MultiByteToWideChar(codepage, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    }
+    if (!count) return bytes;
+    std::wstring wide(count, L'\0');
+    MultiByteToWideChar(codepage, 0, bytes.data(), static_cast<int>(bytes.size()), wide.data(), count);
+    auto size = WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, nullptr, 0, nullptr, nullptr);
+    std::string out(size, '\0');
+    if (size) WideCharToMultiByte(CP_UTF8, 0, wide.data(), count, out.data(), size, nullptr, nullptr);
+    if (starts(out, "\xEF\xBB\xBF")) out.erase(0, 3);
+    return out;
+#else
+    if (charset.empty() || charset == "utf8") charset = "utf-8";
+    if (charset == "gb2312" || charset == "gb_2312-80") charset = "gbk";
+    auto converter = iconv_open("UTF-8", charset.c_str());
+    if (converter == reinterpret_cast<iconv_t>(-1)) return bytes;
+    struct ConverterGuard { iconv_t value; ~ConverterGuard() { iconv_close(value); } } guard{converter};
+    std::string out;
+    auto input = const_cast<char*>(bytes.data());
+    auto remaining = bytes.size();
+    while (remaining) {
+        char buffer[4096];
+        auto output = buffer;
+        std::size_t available = sizeof(buffer);
+        auto result = iconv(converter, &input, &remaining, &output, &available);
+        out.append(buffer, sizeof(buffer) - available);
+        if (result != static_cast<std::size_t>(-1)) continue;
+        if (errno == E2BIG) continue;
+        // Preserve readable text around malformed or incomplete characters.
+        out += "\xEF\xBF\xBD";
+        if (errno == EINVAL) break;
+        ++input;
+        --remaining;
+        iconv(converter, nullptr, nullptr, nullptr, nullptr);
+    }
+    if (starts(out, "\xEF\xBB\xBF")) out.erase(0, 3);
+    return out;
+#endif
+}
+inline std::string decodeHeader(const std::string& value) {
+    static const std::regex word(R"(=\?([^?]+)\?([bBqQ])\?([^?]*)\?=)");
+    std::string out;
+    std::size_t end = 0;
+    bool previousEncoded = false;
+    for (std::sregex_iterator i(value.begin(), value.end(), word), last; i != last; ++i) {
+        auto gap = value.substr(end, static_cast<std::size_t>(i->position()) - end);
+        if (!previousEncoded || !trim(gap).empty()) out += toUtf8(gap, "utf-8");
+        auto decoded = lower((*i)[2].str()) == "b" ? decodeBase64((*i)[3].str()) : decodeQuotedPrintable((*i)[3].str(), true);
+        out += toUtf8(decoded, (*i)[1].str());
+        end = static_cast<std::size_t>(i->position() + i->length());
+        previousEncoded = true;
+    }
+    return out + toUtf8(value.substr(end), "utf-8");
+}
+inline std::string mimeParameter(const std::string& value, const std::string& key) {
+    std::regex expression("(?:^|;)\\s*" + key + R"PARAM(\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]*)))PARAM", std::regex::icase);
+    std::smatch match;
+    if (!std::regex_search(value, match, expression)) return "";
+    auto result = match[1].matched ? match[1].str() : match[2].str();
+    return std::regex_replace(result, std::regex(R"(\\(.))"), "$1");
+}
+struct InlineImage {
+    std::string contentId, location, dataUrl;
+};
+struct MessageBody {
+    std::string text, html;
+    std::vector<std::string> attachments;
+    std::vector<InlineImage> images;
+};
+inline void extractMime(const std::string& raw, MessageBody& result, int depth = 0) {
+    if (depth > 20) return;
+    auto [head, body] = splitMessage(raw);
+    auto headers = parseHeaders(head);
+    auto type = header(headers, "content-type");
+    auto media = lower(trim(type.substr(0, type.find(';'))));
+    auto disposition = header(headers, "content-disposition");
+    auto filename = mimeParameter(disposition, "filename");
+    if (filename.empty()) filename = mimeParameter(type, "name");
+    auto contentId = trim(header(headers, "content-id"));
+    if (contentId.size() >= 2 && contentId.front() == '<' && contentId.back() == '>')
+        contentId = contentId.substr(1, contentId.size() - 2);
+    auto location = trim(header(headers, "content-location"));
+    if (media == "image/jpg") media = "image/jpeg";
+    static const std::set<std::string> imageTypes = {
+        "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp", "image/avif", "image/x-icon", "image/vnd.microsoft.icon"
+    };
+    auto inlineImage = imageTypes.count(media) && (!contentId.empty() || !location.empty());
+    auto attachment = starts(lower(trim(disposition)), "attachment");
+    if (attachment || (!inlineImage && !filename.empty() && !starts(media, "multipart/"))) {
+        result.attachments.push_back(filename.empty() ? "attachment" : decodeHeader(filename));
+        if (!inlineImage) return;
+    }
+    if (starts(media, "multipart/")) {
+        auto boundary = mimeParameter(type, "boundary");
+        if (boundary.empty()) return;
+        std::size_t pos = 0, partStart = std::string::npos;
+        while (pos < body.size()) {
+            auto lineStart = pos;
+            auto lineEnd = body.find('\n', pos);
+            if (lineEnd == std::string::npos) lineEnd = body.size();
+            auto marker = body.substr(pos, lineEnd - pos);
+            pos = std::min(body.size(), lineEnd + 1);
+            if (!marker.empty() && marker.back() == '\r') marker.pop_back();
+            while (!marker.empty() && (marker.back() == ' ' || marker.back() == '\t')) marker.pop_back();
+            if (marker == "--" + boundary || marker == "--" + boundary + "--") {
+                if (partStart != std::string::npos) {
+                    auto partEnd = lineStart;
+                    // The CRLF before a boundary belongs to the delimiter, not the binary part.
+                    if (partEnd > partStart && body[partEnd - 1] == '\n') --partEnd;
+                    if (partEnd > partStart && body[partEnd - 1] == '\r') --partEnd;
+                    extractMime(body.substr(partStart, partEnd - partStart), result, depth + 1);
+                }
+                partStart = marker == "--" + boundary + "--" ? std::string::npos : pos;
+                if (partStart == std::string::npos) break;
+            }
+        }
+        if (partStart != std::string::npos && partStart < body.size()) extractMime(body.substr(partStart), result, depth + 1);
+        return;
+    }
+    auto encoding = lower(trim(header(headers, "content-transfer-encoding")));
+    if (encoding == "base64") body = decodeBase64(body);
+    else if (encoding == "quoted-printable") body = decodeQuotedPrintable(body);
+    if (inlineImage) {
+        result.images.push_back({std::move(contentId), std::move(location), "data:" + media + ";base64," + encodeBase64(body)});
+        return;
+    }
+    if (media == "message/rfc822") { extractMime(body, result, depth + 1); return; }
+    if (media.empty() || media == "text/plain" || media == "text/html") {
+        auto decoded = toUtf8(body, mimeParameter(type, "charset"));
+        auto& target = media == "text/html" ? result.html : result.text;
+        if (!target.empty()) target += "\n\n";
+        target += decoded;
+    }
+}
+}

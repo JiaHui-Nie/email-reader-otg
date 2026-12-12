@@ -1,0 +1,30 @@
+# CMake builds and release packages
+/build/
+/build-*/
+/out/
+/portable/
+/dist/
+/release/
+/releases/
+CMakeUserPresets.json
+*.exe
+*.dll
+*.pdb
+*.obj
+*.o
+*.a
+*.lib
+
+# Editor settings and Python caches
+/.vs/
+/.idea/
+/.vscode/
+__pycache__/
+*.py[cod]
+
+# Local logs and backups
+/backups/
+*.log
+*.bak
+.DS_Store
+Thumbs.db

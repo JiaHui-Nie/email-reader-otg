@@ -1,0 +1,63 @@
+name: Windows 编译和测试
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Windows x64 Release
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: 检出源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+          architecture: x64
+
+      - name: 验证 Changelog 版本历史处理
+        run: python .github/scripts/test_generate_changelog.py
+
+      - name: 配置 CMake 和静态依赖
+        run: >-
+          cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+          -DBUILD_TESTING=ON
+          -DEMAIL_BUNDLED_CURL=ON
+          -DEMAIL_STATIC_RUNTIME=ON
+          "-DPython3_EXECUTABLE=$env:pythonLocation/python.exe"
+
+      - name: 编译 Release
+        run: cmake --build build --config Release --parallel
+
+      - name: 运行集成和 HTML 预览测试
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
+
+      - name: 汇集便携程序
+        run: cmake --install build --config Release --prefix portable
+
+      - name: 加入说明和空白配置模板
+        run: Copy-Item README.md, config.ini -Destination portable
+
+      - name: 上传编译产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: email-reader-otg-windows-x64
+          path: portable/
+          if-no-files-found: error
+          retention-days: 14
+          overwrite: true
