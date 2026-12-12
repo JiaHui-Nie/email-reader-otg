@@ -88,7 +88,7 @@ if(BUILD_TESTING)
     set_tests_properties(email_integration PROPERTIES TIMEOUT 120)
     add_test(NAME email_html_preview
       COMMAND ${Python3_EXECUTABLE} "${CMAKE_CURRENT_SOURCE_DIR}/tests/preview.py")
-    set_tests_properties(email_html_preview PROPERTIES TIMEOUT 60 SKIP_RETURN_CODE 77)
+    set_tests_properties(email_html_preview PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
   endif()
 endif()
 

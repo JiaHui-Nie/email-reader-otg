@@ -80,7 +80,7 @@ inline std::size_t receiveImapBody(char* data, std::size_t size, std::size_t cou
     }
     return receiveImapResponse(data, size, count, context);
 }
-inline void validateImapResponse(const std::string& raw, const std::string& password) {
+inline void validateImapResponse(const std::string& raw, const std::string& password, std::size_t maxBytes) {
     static const std::regex failure(R"(^[^*+ \t]+ (?:NO|BAD)(?: |$))", std::regex::icase);
     static const std::regex literalEnd(R"(\{([0-9]+)\+?\}$)");
     std::size_t pos = 0;
@@ -95,6 +95,9 @@ inline void validateImapResponse(const std::string& raw, const std::string& pass
         std::smatch literal;
         if (std::regex_search(line, literal, literalEnd)) {
             auto length = std::stoull(literal[1].str());
+            // Older libcurl versions may omit an oversized literal from callbacks.
+            // Its declared length still identifies a size-limit failure precisely.
+            if (length > maxBytes) throw std::runtime_error("IMAP response exceeds the configured size limit");
             if (length > raw.size() - pos) throw std::runtime_error("Truncated IMAP response");
             pos += static_cast<std::size_t>(length);
         }
@@ -151,11 +154,15 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
             case CURLE_SSL_CONNECT_ERROR: reason = "TLS handshake failed; check security mode and port"; break;
             case CURLE_PEER_FAILED_VERIFICATION: reason = "TLS certificate verification failed"; break;
             case CURLE_LOGIN_DENIED: reason = "IMAP login failed; check account, app password, and whether IMAP is enabled"; break;
+            case CURLE_FILESIZE_EXCEEDED: reason = "IMAP response exceeds the configured size limit"; break;
+#if LIBCURL_VERSION_NUM >= 0x080600
+            case CURLE_TOO_LARGE: reason = "IMAP response exceeds libcurl's size limit"; break;
+#endif
             default: reason = "IMAP request failed (libcurl " + std::to_string(status) + ')';
         }
         throw std::runtime_error(reason + ": " + redact(trim(error[0] ? error : curl_easy_strerror(status)), c.password));
     }
-    validateImapResponse(response.data, c.password);
+    validateImapResponse(response.data, c.password, maxBytes);
     return std::move(response.data);
 }
 

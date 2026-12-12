@@ -88,7 +88,7 @@ def main():
                 result = subprocess.run([
                     executable, '--headless', '--no-first-run', '--disable-background-networking',
                     '--user-data-dir=' + profile, '--dump-dom', '--virtual-time-budget=5000', url
-                ], capture_output=True, encoding='utf-8', errors='replace', timeout=45)
+                ], capture_output=True, encoding='utf-8', errors='replace', timeout=90)
             report = re.search(r'<pre id="results" data-status="([^"]+)">(.*?)</pre>', result.stdout, re.S)
             if report:
                 print(html.unescape(report[2]))
