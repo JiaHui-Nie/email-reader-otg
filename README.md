@@ -109,7 +109,7 @@ cmake --build build --parallel
 
 Windows 输出通常为 `build/Release/email.exe`（Visual Studio）或 `build/email.exe`（MinGW）；Linux、macOS 为 `build/email`。网页自动复制到程序旁的 `web` 目录，根目录的 `config.ini` 作为模板自动复制到程序同目录。输出目录已有 `config.ini` 时保留原文件，后续构建不会覆盖；请在程序同目录的配置中填写或修改账号。若要重新使用模板，可先备份并移走输出目录的 `config.ini`，再构建。可以把程序、`web`、`config.ini` 和 `licenses` 一起放进 U 盘。
 
-可用 `cmake --install build --config Release --prefix portable` 汇集程序、网页和许可证，再手动放入自己的配置。如果使用动态 libcurl，还需按所选库和平台准备运行时依赖。
+可用 `cmake --install build --config Release --prefix build/portable` 将程序、网页和许可证汇集到 `build/portable/`，再手动放入自己的配置。如果使用动态 libcurl，还需按所选库和平台准备运行时依赖。
 
 可选参数：
 

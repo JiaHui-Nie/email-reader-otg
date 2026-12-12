@@ -104,10 +104,10 @@ jobs:
         run: ctest --test-dir build -C Release --output-on-failure --no-tests=error
 
       - name: 汇集便携程序
-        run: cmake --install build --config Release --prefix portable
+        run: cmake --install build --config Release --prefix build/portable
 
       - name: 加入说明和空白配置模板
-        run: cp README.md LICENSE config.ini portable/
+        run: cp README.md LICENSE config.ini build/portable/
 
       - name: 为正式版本生成 Changelog
         if: github.ref_type == 'tag'
@@ -116,12 +116,12 @@ jobs:
           --tag "$PACKAGE_VERSION"
           --repository "$GITHUB_REPOSITORY"
           --server-url "$GITHUB_SERVER_URL"
-          --output portable/CHANGELOG.md
+          --output build/portable/CHANGELOG.md
 
       - name: 打包对应平台的程序
-        working-directory: portable
+        working-directory: build/portable
         run: |
-          mkdir -p ../dist
+          mkdir -p ../../dist
           package_name="email-reader-otg${PACKAGE_VERSION:+-$PACKAGE_VERSION}-${PACKAGE_PLATFORM}-${PACKAGE_ARCHITECTURE}"
           executable=email
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
@@ -132,9 +132,9 @@ jobs:
             files+=(CHANGELOG.md)
           fi
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
-            python -m zipfile -c "../dist/$package_name.zip" "${files[@]}"
+            python -m zipfile -c "../../dist/$package_name.zip" "${files[@]}"
           else
-            tar -czf "../dist/$package_name.tar.gz" "${files[@]}"
+            tar -czf "../../dist/$package_name.tar.gz" "${files[@]}"
           fi
 
       - name: 上传编译产物
