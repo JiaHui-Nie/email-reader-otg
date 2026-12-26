@@ -351,7 +351,17 @@ function renderAccountBox() {
     const text = node('div', 'option-text');
     text.append(node('div', 'option-name', sectionName(acc)), node('div', 'option-mail', acc.account || t('noAccount')));
     option.append(optionAvatar, text);
-    option.addEventListener('click', () => { activeSection = acc.section; closeAccountMenu(); renderAccountBox(); updateAccount(); });
+    option.addEventListener('click', () => {
+      if (activeSection === acc.section) { closeAccountMenu(); return; }
+      activeSection = acc.section;
+      selected = '';
+      closeAccountMenu();
+      renderAccountBox();
+      updateAccount();
+      activeFolder = 'INBOX';
+      $('folderTitle').textContent = t('inbox');
+      poll();
+    });
     menu.append(option);
   }
   box.append(menu);
@@ -521,9 +531,10 @@ function createAccount() {
   const name = input.value.trim();
   if (!/^[A-Za-z0-9_.-]+$/.test(name)) { notice(t('noticeSectionChars')); return; }
   if (name.toLowerCase() === 'imap') { notice(t('noticeReserved')); return; }
-  if (settingsAccounts.some(a => a.section === name)) { notice(t('noticeExists', {name})); return; }
-  settingsAccounts.push({section: name, account: ''});
-  settingsTab = name;
+  const section = 'imap.' + name;
+  if (settingsAccounts.some(a => a.section.toLowerCase() === section.toLowerCase())) { notice(t('noticeExists', {name})); return; }
+  settingsAccounts.push({section, name, account: ''});
+  settingsTab = section;
   creatingAccount = false;
   input.value = '';
   notice('');
@@ -557,11 +568,15 @@ function renderStatus() {
   $('refresh').title = t('refreshInbox');
   notice(!state.configured ? t('noticeUnconfigured') : state.error ? t('noticeError', {error: state.error}) : '');
 }
+function sectionQuery() {
+  const acc = activeAccount();
+  return acc && acc.section ? '?section=' + encodeURIComponent(acc.section) : '';
+}
 async function poll() {
   if (polling) return;
   polling = true;
   try {
-    state = await api('/api/messages');
+    state = await api('/api/messages' + sectionQuery());
     renderStatus();
     renderList(state.messages);
   } catch (error) { notice(t('noticeService') + ' ' + error.message); }
@@ -746,14 +761,14 @@ async function openMail(uid) {
   document.querySelectorAll('.mail').forEach(button => button.classList.toggle('selected', button.dataset.uid === uid));
   $('reader').replaceChildren(node('div', 'empty', t('loadingMessage')));
   try {
-    const message = await api('/api/message/' + encodeURIComponent(uid));
+    const message = await api('/api/message/' + encodeURIComponent(uid) + sectionQuery());
     if (version !== selectionVersion) return;
     showMessage(message);
   } catch (error) { if (version === selectionVersion) $('reader').replaceChildren(node('div', 'empty', t('loadFailed', {error: error.message}))); }
 }
 async function refreshInbox() {
   $('refresh').disabled = true;
-  try { await api('/api/refresh', {method: 'POST'}); await poll(); }
+  try { await api('/api/refresh' + sectionQuery(), {method: 'POST'}); await poll(); }
   catch (error) { notice(error.message); $('refresh').disabled = false; }
 }
 $('settingsClose').addEventListener('click', () => { $('settingsModal').hidden = true; });

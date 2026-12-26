@@ -614,6 +614,42 @@ def run(executable):
                 proxy.shutdown()
                 proxy.server_close()
 
+        with state.lock:
+            state.messages[101] = sample_message()
+        multi_port = unused_port()
+        multi_config = temp / 'multi.ini'
+        def account_section(name, max_messages):
+            return ('[%s]\nserver = 127.0.0.1\nport = %d\nusername = reader@example.test\npassword = %s\n'
+                    'security = none\nrefresh_interval = 1\nmax_messages = %d\n'
+                    % (name, imap.server_address[1], TEST_PASSWORD, max_messages))
+        multi_config.write_text(account_section('imap', 2) + account_section('imap.Work', 1)
+                                + '[http]\nport = %d\nopen_browser = false\n' % multi_port, encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, multi_config, temp, output)
+            try:
+                def named_ready():
+                    code, data = request(multi_port, '/api/messages?section=imap.Work')
+                    return data if code == 200 and data.get('last_success') else None
+                data = until(named_ready, 'named account refresh')
+                assert [a['section'] for a in data['accounts']] == ['imap', 'imap.Work'], data['accounts']
+                assert data['accounts'][0]['name'] == '' and data['accounts'][1]['name'] == 'Work', data['accounts']
+                assert all('password' not in a for a in data['accounts'])
+                assert data['section'] == 'imap.Work' and 'configured' in data
+                code, default_data = request(multi_port, '/api/messages')
+                assert code == 200 and default_data['section'] == 'imap', default_data
+                code, message = request(multi_port, '/api/message/101?section=imap.Work')
+                assert code == 200 and '你好，这是纯文本正文。' in message['text'], message
+                assert request(multi_port, '/api/messages?section=imap.Missing')[0] == 404
+                assert request(multi_port, '/api/refresh?section=imap.Work', method='POST')[0] == 202
+            finally:
+                stop(process)
+        print('PASS: multiple named [imap.*] accounts with per-section API and default [imap] compatibility')
+
+        multi_config.write_text(account_section('imap', 2) + account_section('imap', 1), encoding='utf-8-sig')
+        invalid = subprocess.run([str(executable), '--config', str(multi_config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
+        assert invalid.returncode == 1 and b'duplicate key' in invalid.stdout
+        print('PASS: duplicate keys inside the same section are still rejected')
+
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')
         invalid = subprocess.run([str(executable), '--config', str(config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)

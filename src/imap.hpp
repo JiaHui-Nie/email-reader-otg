@@ -143,7 +143,7 @@ struct ImapConnection {
     ImapConnection& operator=(const ImapConnection&) = delete;
 
     static std::string keyFor(const Config& c) {
-        return lower(c.server) + ':' + std::to_string(c.imapPort) + '|' + c.username + '|' + c.password
+        return lower(c.section) + '|' + lower(c.server) + ':' + std::to_string(c.imapPort) + '|' + c.username + '|' + c.password
              + '|' + c.mailbox + '|' + lower(c.security) + '|' + lower(c.proxy);
     }
     CURL* acquire(const Config& c) {

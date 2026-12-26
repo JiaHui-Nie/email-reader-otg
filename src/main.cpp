@@ -12,86 +12,138 @@ inline Json itemJson(const MailItem& item) {
     return {{"uid", std::to_string(item.uid)}, {"subject", item.subject}, {"from", item.from},
             {"to", item.to}, {"date", item.date}, {"seen", item.seen}, {"size", item.size}};
 }
+inline Json accountJson(const Config& c) {
+    return {{"section", c.section}, {"name", c.name}, {"account", c.username},
+            {"mailbox", c.mailbox}, {"server", c.server}, {"port", c.imapPort},
+            {"security", c.security}, {"proxy", c.proxy},
+            {"refresh_interval", c.refreshSeconds}, {"max_messages", c.maxMessages},
+            {"max_message_mb", c.maxMessageMb}, {"timeout", c.timeoutSeconds},
+            {"load_remote_images", c.loadRemoteImages}, {"idle", c.idle},
+            {"high_fidelity", c.highFidelity}, {"ready", c.ready()}};
+}
 inline void respond(httplib::Response& response, const Json& value, int status = 200) {
     response.status = status;
     response.set_content(value.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json; charset=utf-8");
 }
 
-class MailService {
-    const Config config_;
-    mutable std::mutex mutex_;
-    std::mutex refreshMutex_;
-    std::thread starter_;
-    Inbox inbox_;
-    bool refreshing_ = false;
-    std::chrono::steady_clock::time_point lastRefresh_{};
-    std::string error_, lastSuccess_;
+struct AccountState {
+    const AppConfig* app = nullptr;
+    Config config;
+    std::mutex mutex;
+    std::mutex refreshMutex;
+    Inbox inbox;
+    bool refreshing = false;
+    std::chrono::steady_clock::time_point lastRefresh{};
+    std::string error, lastSuccess;
+    std::thread starter;
+
+    explicit AccountState(const AppConfig& owner, Config c) : app(&owner), config(std::move(c)) {
+        if (!config.ready())
+            error = "Fill in " + config.section + ".server, .username and .password in config.ini, then restart the application.";
+    }
+    ~AccountState() { stop(); }
+    AccountState(const AccountState&) = delete;
+    AccountState& operator=(const AccountState&) = delete;
 
     void performRefresh(bool force) {
-        std::lock_guard<std::mutex> serialize(refreshMutex_);
+        std::lock_guard<std::mutex> serialize(refreshMutex);
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            if (!force && std::chrono::steady_clock::now() - lastRefresh_ < std::chrono::seconds(config_.refreshSeconds)) return;
-            refreshing_ = true;
+            std::lock_guard<std::mutex> lock(mutex);
+            if (!force && std::chrono::steady_clock::now() - lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
+            refreshing = true;
         }
         auto began = std::chrono::steady_clock::now();
         Inbox fresh;
-        std::string error;
+        std::string failure;
         try {
-            log("INFO", "Refreshing IMAP inbox at " + config_.server + ':' + std::to_string(config_.imapPort));
-            fresh = fetchInbox(config_);
+            log("INFO", "Refreshing " + config.section + " inbox at " + config.server + ':' + std::to_string(config.imapPort));
+            fresh = fetchInbox(config);
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-            log("INFO", "Inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
+            log("INFO", config.section + " inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
         } catch (const std::exception& e) {
-            error = redact(redact(e.what(), config_.password), config_.proxy);
-            log("ERROR", error);
+            failure = app->redactAll(e.what());
+            log("ERROR", config.section + ": " + failure);
         }
         {
-            std::lock_guard<std::mutex> lock(mutex_);
-            refreshing_ = false;
-            error_ = std::move(error);
-            if (error_.empty()) { inbox_ = std::move(fresh); lastSuccess_ = timestamp(); }
+            std::lock_guard<std::mutex> lock(mutex);
+            refreshing = false;
+            error = std::move(failure);
+            if (error.empty()) { inbox = std::move(fresh); lastSuccess = timestamp(); }
             // Both success and failure count as a refresh so a slow or broken
             // server is not hammered on every 2-second page poll.
-            lastRefresh_ = std::chrono::steady_clock::now();
+            lastRefresh = std::chrono::steady_clock::now();
         }
+    }
+    void start() {
+        if (!config.ready()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            refreshing = true;
+            lastRefresh = std::chrono::steady_clock::now();
+        }
+        starter = std::thread([this] { performRefresh(true); });
+    }
+    void stop() { if (starter.joinable()) starter.join(); }
+};
+
+class MailService {
+    AppConfig app_;
+    std::vector<std::unique_ptr<AccountState>> states_;
+
+    AccountState* find(const std::string& section) const {
+        auto target = lower(section);
+        for (const auto& state : states_)
+            if (lower(state->config.section) == target) return state.get();
+        return nullptr;
     }
 public:
-    explicit MailService(Config config) : config_(std::move(config)) {
-        if (!config_.ready()) error_ = "Fill in imap.server, imap.username and imap.password in config.ini, then restart the application.";
+    explicit MailService(AppConfig config) : app_(std::move(config)) {
+        for (const auto& account : app_.accounts)
+            states_.push_back(std::make_unique<AccountState>(app_, account));
     }
     ~MailService() { stop(); }
-    void start() {
-        if (!config_.ready()) return;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            refreshing_ = true;
-            lastRefresh_ = std::chrono::steady_clock::now();
-        }
-        starter_ = std::thread([this] { performRefresh(true); });
+    void start() { for (const auto& state : states_) state->start(); }
+    void stop() { for (const auto& state : states_) state->stop(); }
+    std::vector<std::string> sections() const {
+        std::vector<std::string> result;
+        for (const auto& state : states_) result.push_back(state->config.section);
+        return result;
     }
-    void stop() { if (starter_.joinable()) starter_.join(); }
-    bool requestRefresh() {
-        if (!config_.ready()) return false;
-        performRefresh(true);
+    bool has(const std::string& section) const { return find(section) != nullptr; }
+    bool requestRefresh(const std::string& section) {
+        if (section.empty()) {
+            bool any = false;
+            for (const auto& state : states_) if (state->config.ready()) { state->performRefresh(true); any = true; }
+            return any;
+        }
+        auto* state = find(section);
+        if (!state || !state->config.ready()) return false;
+        state->performRefresh(true);
         return true;
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.
-    Json snapshot() {
-        if (config_.ready()) performRefresh(false);
-        std::lock_guard<std::mutex> lock(mutex_);
+    Json snapshot(const std::string& section) {
+        auto* state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        if (state->config.ready()) state->performRefresh(false);
+        std::lock_guard<std::mutex> lock(state->mutex);
         auto items = Json::array();
-        for (const auto& item : inbox_.items) items.push_back(itemJson(item));
-        return {{"configured", config_.ready()}, {"account", config_.username}, {"mailbox", config_.mailbox},
-                {"refresh_interval", config_.refreshSeconds}, {"max_messages", config_.maxMessages},
-                {"refreshing", refreshing_}, {"last_success", lastSuccess_}, {"error", error_},
-                {"total", inbox_.total}, {"messages", std::move(items)}};
+        for (const auto& item : state->inbox.items) items.push_back(itemJson(item));
+        auto accounts = Json::array();
+        for (const auto& account : app_.accounts) accounts.push_back(accountJson(account));
+        return {{"configured", state->config.ready()}, {"account", state->config.username},
+                {"section", state->config.section}, {"mailbox", state->config.mailbox},
+                {"refresh_interval", state->config.refreshSeconds}, {"max_messages", state->config.maxMessages},
+                {"refreshing", state->refreshing}, {"last_success", state->lastSuccess}, {"error", state->error},
+                {"total", state->inbox.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
-    Json message(std::uint64_t uid) const {
-        if (!config_.ready()) throw std::runtime_error("Configure the IMAP account first");
-        log("INFO", "Reading message UID " + std::to_string(uid));
-        auto raw = fetchMessage(config_, uid);
+    Json message(const std::string& section, std::uint64_t uid) const {
+        auto* state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
+        log("INFO", "Reading message UID " + std::to_string(uid) + " from " + state->config.section);
+        auto raw = fetchMessage(state->config, uid);
         FetchRecord record;
         record.uid = uid; record.literal = raw;
         auto item = itemJson(makeMailItem(record));
@@ -136,7 +188,7 @@ int run(const std::vector<fs::path>& arguments) {
             if (valid) i18nCodes.insert(std::move(code));
         }
     } catch (const std::exception& e) {
-        log("WARN", "Cannot read i18n manifest: " + redact(redact(e.what(), config.password), config.proxy));
+        log("WARN", "Cannot read i18n manifest: " + config.redactAll(e.what()));
     }
     MailService service(config);
     httplib::Server server;
@@ -179,25 +231,35 @@ int run(const std::vector<fs::path>& arguments) {
             if (!i18nCodes.count(code)) { respond(response, {{"error", "Unknown language"}}, 404); return; }
             respond(response, Json::parse(readFile(i18nDir / (code + ".json"))));
         } catch (const std::exception& e) {
-            log("ERROR", "Cannot read i18n pack " + code + ": " + redact(redact(e.what(), config.password), config.proxy));
+            log("ERROR", "Cannot read i18n pack " + code + ": " + config.redactAll(e.what()));
             respond(response, {{"error", "Cannot read language pack"}}, 500);
         }
     });
-    server.Get("/api/messages", [&](const httplib::Request&, httplib::Response& response) { respond(response, service.snapshot()); });
+    server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
+        auto section = request.get_param_value("section");
+        if (section.empty()) section = config.accounts.empty() ? "imap" : config.accounts.front().section;
+        try { respond(response, service.snapshot(section)); }
+        catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
+    });
     server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
         try {
             auto uid = std::stoull(request.matches[1].str());
             if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
-            respond(response, service.message(uid));
+            auto section = request.get_param_value("section");
+            if (section.empty()) section = config.accounts.empty() ? "imap" : config.accounts.front().section;
+            respond(response, service.message(section, uid));
         } catch (const std::exception& e) {
-            auto error = redact(redact(e.what(), config.password), config.proxy);
+            auto error = config.redactAll(e.what());
             log("ERROR", error);
             respond(response, {{"error", error}}, 502);
         }
     });
-    server.Post("/api/refresh", [&](const httplib::Request&, httplib::Response& response) {
-        if (service.requestRefresh()) respond(response, {{"ok", true}}, 202);
-        else respond(response, {{"error", "Fill in config.ini and restart the application"}}, 503);
+    server.Post("/api/refresh", [&](const httplib::Request& request, httplib::Response& response) {
+        auto section = request.get_param_value("section");
+        try {
+            if (service.requestRefresh(section)) respond(response, {{"ok", true}}, 202);
+            else respond(response, {{"error", "Fill in config.ini and restart the application"}}, 503);
+        } catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
     });
     server.set_error_handler([](const httplib::Request&, httplib::Response& response) {
         if (response.body.empty()) respond(response, {{"error", "Request failed or resource not found"}}, response.status);
@@ -206,7 +268,7 @@ int run(const std::vector<fs::path>& arguments) {
         respond(response, {{"error", "Internal server error; check the console"}}, 500);
     });
     server.set_logger([](const httplib::Request& request, const httplib::Response& response) {
-        if (request.path != "/api/messages" && request.path != "/favicon.ico")
+        if (!starts(request.path, "/api/messages") && request.path != "/favicon.ico")
             log("HTTP", request.method + ' ' + request.path + " -> " + std::to_string(response.status));
     });
     if (!server.bind_to_port("127.0.0.1", config.httpPort))
@@ -214,8 +276,10 @@ int run(const std::vector<fs::path>& arguments) {
     log("INFO", "Config: " + configPath.u8string());
     log("INFO", "Server: http://localhost:" + std::to_string(config.httpPort));
     log("INFO", "Also available at http://127.0.0.1:" + std::to_string(config.httpPort));
-    log("INFO", "Minimum refresh interval: " + std::to_string(config.refreshSeconds) + " s; press Ctrl+C to stop.");
-    if (!config.ready()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password, then restart.");
+    log("INFO", "Configured accounts: " + std::to_string(config.accounts.size()) +
+        "; minimum refresh interval: " + (config.accounts.empty() ? "30" : std::to_string(config.accounts.front().refreshSeconds)) +
+        " s; press Ctrl+C to stop.");
+    if (!config.anyReady()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password, then restart.");
     service.start();
     if (config.openBrowser && !noBrowser && !openBrowser("http://localhost:" + std::to_string(config.httpPort)))
         log("INFO", "Open the server address in your browser to read mail.");
