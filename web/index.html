@@ -80,11 +80,6 @@
     .search-box input:focus-visible { outline: none; }
     .search-box button { border: 0; background: transparent; color: #718096; font-size: 17px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
     .search-box button:hover { color: #243247; }
-    .find-bar { display: flex; align-items: center; gap: 6px; margin: 0 0 14px; font-size: 12px; color: #4a5b73; flex-wrap: wrap; }
-    .find-bar input { font-size: 12px; padding: 5px 8px; border: 1px solid #d5dde8; border-radius: 6px; width: 180px; color: #243247; }
-    .find-bar button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 4px 8px; font-size: 12px; }
-    .find-bar button:disabled { opacity: .5; cursor: default; }
-    .find-bar .find-status { color: #718096; min-width: 46px; }
     mark.mail-find { background: #ffe27a; color: inherit; padding: 0; border-radius: 2px; }
     mark.mail-find.current { background: #ff9f43; }
     #notice { padding: 13px 20px; margin: 16px 22px 0; border-radius: 7px; background: #fff3db; border: 1px solid #efcf96; font-size: 14px; overflow-wrap: anywhere; }
@@ -108,10 +103,12 @@
     .meta .on-behalf { color: #8a97a8; font-size: 12px; }
     .meta .addr-name { color: #111827; font-weight: 600; }
     .meta .addr-address { color: #718096; }
-    .tools { margin: 20px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .tools { margin: 16px 0 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
     .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
+    .tools input[type="search"] { font-size: 12px; padding: 4px 8px; border: 1px solid #d5dde8; border-radius: 6px; width: 168px; color: #243247; margin-left: 4px; }
+    .tools .find-status { color: #718096; font-size: 12px; min-width: 46px; }
     .login-gate { position: fixed; inset: 0; z-index: 100; background: #f3f6fa; display: flex; align-items: center; justify-content: center; }
     .login-gate[hidden] { display: none; }
     .login-card { width: 320px; background: #fff; border: 1px solid #e2e7ef; border-radius: 10px; padding: 24px; box-shadow: 0 10px 30px rgba(30, 50, 80, .12); display: flex; flex-direction: column; gap: 12px; }
@@ -1599,7 +1596,7 @@ function showMessage(message, mode) {
   toLine.append(document.createTextNode(t('to')));
   appendAddressNodes(toLine, message.to, '');
   metadata.append(fromLine, toLine, node('div', '', t('date') + formatMailDate(message.date)));
-  const tools = node('div', 'tools'), findBar = node('div', 'find-bar'), content = node('div');
+  const tools = node('div', 'tools'), content = node('div');
   findInput = document.createElement('input');
   findInput.type = 'search'; findInput.placeholder = t('findInMessage'); findInput.setAttribute('aria-label', t('findInMessage'));
   const prev = node('button', '', t('findPrev')), next = node('button', '', t('findNext'));
@@ -1628,7 +1625,6 @@ function showMessage(message, mode) {
     const term = findInput.value.trim();
     if (term !== lastFindTerm) applyFind(term); else stepFind(1);
   });
-  findBar.append(node('span', '', t('findInMessage')), findInput, prev, next, findStatus);
   const plain = node('button', '', t('plainText')), html = node('button', '', t('htmlBody'));
   const remoteButton = node('button', 'remote-load', '');
   plain.type = html.type = remoteButton.type = 'button';
@@ -1661,8 +1657,8 @@ function showMessage(message, mode) {
     }
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, remoteButton);
-  $('reader').append(heading, metadata, tools, findBar, content);
+  tools.append(plain, html, remoteButton, findInput, prev, next, findStatus);
+  $('reader').append(heading, metadata, tools, content);
   if (message.attachments && message.attachments.length) {
     const box = node('div', ''); box.id = 'attachments';
     box.append(node('span', '', t('attachments')));
@@ -1734,7 +1730,7 @@ document.addEventListener('click', event => { if (!$('accountBox').contains(even
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); }
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
-    const input = document.querySelector('.find-bar input');
+    const input = document.querySelector('#reader .tools input[type="search"]');
     if (input) { event.preventDefault(); input.focus(); input.select(); }
   }
 });
