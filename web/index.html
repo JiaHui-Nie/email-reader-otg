@@ -1086,7 +1086,6 @@ async function saveSettings() {
     await poll();
     await loadFolders();
     updateAccount();
-    notice(t('noticeSaved'));
   } catch (error) {
     showSettingsError(error.message);
   } finally {
