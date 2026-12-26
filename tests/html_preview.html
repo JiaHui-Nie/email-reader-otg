@@ -624,6 +624,126 @@ appFrame.addEventListener('load', async () => {
     }
     const downloadReport = await (await fetch('/test-downloads')).json();
     check(downloadReport.raw.length === 0, '测试中拦截锚点点击，未实际请求原文下载');
+    // 右键标为已读 / 未读：只更新该邮件状态，不重建列表、不移动滚动位置
+    const mailMenu = layoutDoc.getElementById('mailMenu');
+    const toggleSeenItem = layoutDoc.getElementById('mailToggleSeen');
+    const mailFor = uid => layoutDoc.querySelector('#list .mail[data-uid="' + uid + '"]');
+    const openMenuFor = uid => {
+      const event = new app.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 160, clientY: 140});
+      mailFor(uid).dispatchEvent(event);
+      return event;
+    };
+    const seenReport = async () => (await fetch('/test-seen')).json();
+    listEl.style.paddingBottom = '1200px';
+    listEl.scrollTop = 180;
+    check(listEl.scrollTop >= 100, '邮件列表可滚动，用于验证标已读不重置位置');
+    check(liveMail() && !liveMail().classList.contains('unread') && mailFor('102').classList.contains('unread'),
+      '初始状态：101 为已读，102 为未读（未读加粗样式）');
+    const mail101 = liveMail(), mail102 = mailFor('102');
+    openMenuFor('101');
+    check(!mailMenu.hidden && toggleSeenItem.textContent === app.t('markUnread') && !toggleSeenItem.disabled
+      && layoutDoc.getElementById('mailDownload').textContent === app.t('downloadEml'),
+      '右键已读邮件显示“标为未读”与下载项');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    check(mailMenu.hidden, '按 Esc 关闭含已读操作的右键菜单');
+    openMenuFor('102');
+    check(!mailMenu.hidden && toggleSeenItem.textContent === app.t('markRead'),
+      '右键未读邮件显示“标为已读”');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+
+    const originalAppFetch = app.fetch;
+    let releaseSeenMutation;
+    const seenGate = new Promise(resolve => { releaseSeenMutation = resolve; });
+    app.fetch = (url, options) => String(url).includes('/seen')
+      ? seenGate.then(() => originalAppFetch(url, options)) : originalAppFetch(url, options);
+    try {
+      openMenuFor('101');
+      toggleSeenItem.click();
+      check(mailMenu.hidden, '点击标为已读/未读后立即关闭右键菜单');
+      openMenuFor('101');
+      check(!mailMenu.hidden && toggleSeenItem.disabled, '请求进行中再次右键时菜单项禁用，避免重复提交');
+      toggleSeenItem.click();
+      releaseSeenMutation();
+      check(await waitFor(() => mail101.classList.contains('unread')), '标为未读成功后列表未读样式立即切换');
+      app.closeMailMenu();
+    } finally {
+      app.fetch = originalAppFetch;
+    }
+    let seenState = await seenReport();
+    check(seenState.requests.length === 1
+      && seenState.requests[0].path === '/api/message/101/seen?section=imap&mailbox=Work%2FProjects'
+      && seenState.requests[0].body && seenState.requests[0].body.seen === false && seenState.state['101'] === false,
+      '标为未读只发出一次正确请求并更新服务器模拟状态');
+    check(mailMenu.hidden && liveMail() === mail101 && mail101.classList.contains('unread')
+      && mail102.classList.contains('unread') && layoutDoc.getElementById('subject').textContent === '测试邮件 101'
+      && Math.abs(listEl.scrollTop - 180) <= 1,
+      '标为未读不重建列表、不重置滚动位置、不影响当前打开的正文与其他邮件状态');
+    await app.poll();
+    check(liveMail() === mail101 && mail101.classList.contains('unread') && Math.abs(listEl.scrollTop - 180) <= 1,
+      '下一次轮询返回相同已读状态时不重建列表也不重置滚动位置');
+
+    openMenuFor('102');
+    check(!mailMenu.hidden && toggleSeenItem.textContent === app.t('markRead') && !toggleSeenItem.disabled,
+      '未读邮件菜单项可正常操作');
+    toggleSeenItem.click();
+    check(await waitFor(() => !mail102.classList.contains('unread')), '标为已读成功后移除未读加粗样式');
+    seenState = await seenReport();
+    check(seenState.requests.length === 2
+      && seenState.requests[1].path === '/api/message/102/seen?section=imap&mailbox=Work%2FProjects'
+      && seenState.requests[1].body && seenState.requests[1].body.seen === true && seenState.state['102'] === true,
+      '标为已读发送 seen=true 并更新服务器模拟状态');
+    await app.poll();
+    check(mailFor('102') === mail102 && !mail102.classList.contains('unread') && Math.abs(listEl.scrollTop - 180) <= 1,
+      '标为已读后轮询同样不重建列表、不重置滚动位置');
+    openMenuFor('101');
+    check(toggleSeenItem.textContent === app.t('markRead'), '已标为未读的邮件右键后显示“标为已读”');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+
+    await fetch('/test-seen?fail=1');
+    openMenuFor('102');
+    check(toggleSeenItem.textContent === app.t('markUnread'), '失败用例前 102 处于已读状态');
+    toggleSeenItem.click();
+    check(await waitFor(() => !layoutDoc.getElementById('notice').hidden
+      && layoutDoc.getElementById('notice').textContent === app.t('noticeSeenError', {error: 'IMAP command rejected: STORE denied'})),
+      '修改已读状态失败时显示错误提示');
+    seenState = await seenReport();
+    check(seenState.requests.length === 3 && mailFor('102') === mail102 && !mail102.classList.contains('unread')
+      && layoutDoc.getElementById('subject').textContent === '测试邮件 101',
+      '修改失败不改变本地未读样式，也不重建列表');
+    await fetch('/test-seen?fail=0');
+    openMenuFor('102');
+    check(!toggleSeenItem.disabled, '修改失败后解除请求锁，可再次操作');
+    app.notice('');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    listEl.style.paddingBottom = '';
+    listEl.scrollTop = 0;
+
+    const langSelect = layoutDoc.getElementById('cfgLanguage');
+    const originalLangValue = langSelect.value, originalLang = layoutDoc.documentElement.lang;
+    langSelect.value = 'en';
+    langSelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => layoutDoc.documentElement.lang === 'en'), '切换到英文语言包检查右键文案');
+    openMenuFor('101');
+    check(layoutDoc.getElementById('mailToggleSeen').textContent === 'Mark as read'
+      && layoutDoc.getElementById('mailDownload').textContent === 'Download original message (.eml)',
+      '英文语言包下右键标为已读/未读与下载文案正确');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    langSelect.value = 'zh-CN';
+    langSelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => layoutDoc.documentElement.lang === 'zh-CN'), '切换到中文语言包检查右键文案');
+    openMenuFor('102');
+    check(layoutDoc.getElementById('mailToggleSeen').textContent === '标为未读',
+      '中文语言包下右键已读邮件的“标为未读”文案正确');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    langSelect.value = originalLangValue;
+    langSelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => layoutDoc.documentElement.lang === originalLang), '恢复原界面语言');
+    const enPack = await (await fetch('/api/i18n/en')).json();
+    const zhPack = await (await fetch('/api/i18n/zh-CN')).json();
+    check(Object.keys(enPack).sort().join('|') === Object.keys(zhPack).sort().join('|')
+      && enPack.markRead === 'Mark as read' && enPack.markUnread === 'Mark as unread'
+      && zhPack.markRead === '标为已读' && zhPack.markUnread === '标为未读',
+      '中英文语言包键集一致并包含标为已读/未读文案');
     // 移动端 ≤800px：单页切换、返回恢复列表滚动位置与侧栏抽屉
     const appEl = layoutDoc.getElementById('app');
     const sidebar = layoutDoc.getElementById('sidebar');

@@ -240,6 +240,11 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
     connection.detachCallbacks();
     if (response.tooLarge) throw std::runtime_error("IMAP response exceeds the configured size limit");
     if (response.allocationFailed) throw std::runtime_error("Cannot allocate memory for the IMAP response");
+    if (status == CURLE_QUOTE_ERROR) {
+        // libcurl reports a tagged NO/BAD to a custom command as CURLE_QUOTE_ERROR;
+        // surface the server's tagged line when it was captured before falling back.
+        validateImapResponse(response.data, c.password, maxBytes);
+    }
     if (status != CURLE_OK) {
         std::string reason;
         switch (status) {
@@ -699,5 +704,21 @@ inline std::string fetchMessage(const Config& config, std::uint64_t uid) {
         return record.literal;
     }
     throw std::runtime_error("Message body was not returned; it may have been removed");
+}
+// Manual read-state change requested from the message list. Body, attachment
+// and raw-message downloads still use BODY.PEEK and never call this.
+inline void markMessageSeen(const Config& config, std::uint64_t uid, bool seen) {
+    if (!uid || uid > 0xffffffffULL) throw std::runtime_error("Invalid message UID");
+    auto command = "UID STORE " + std::to_string(uid) + (seen ? " +FLAGS.SILENT (\\Seen)" : " -FLAGS.SILENT (\\Seen)");
+    auto raw = requestImap(config, command, 65536);
+    static const std::regex completed(R"(^[^*+ \t]+ OK(?: |$))", std::regex::icase);
+    bool confirmed = false;
+    std::istringstream lines(raw);
+    std::string line;
+    while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (std::regex_search(line, completed)) { confirmed = true; break; }
+    }
+    if (!confirmed) throw std::runtime_error("IMAP server did not confirm the read state change");
 }
 }
