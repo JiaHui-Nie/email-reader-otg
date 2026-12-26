@@ -347,7 +347,7 @@ inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
 struct MailItem {
     std::uint64_t uid = 0, size = 0;
     bool seen = false;
-    std::string subject, from, to, date;
+    std::string subject, from, sender, to, date;
 };
 inline MailItem makeMailItem(const FetchRecord& record) {
     auto h = parseHeaders(record.literal);
@@ -355,6 +355,7 @@ inline MailItem makeMailItem(const FetchRecord& record) {
     item.uid = record.uid; item.size = record.size; item.seen = record.seen;
     item.subject = decodeHeader(header(h, "subject"));
     item.from = decodeHeader(header(h, "from"));
+    item.sender = decodeHeader(header(h, "sender"));
     item.to = decodeHeader(header(h, "to"));
     item.date = decodeHeader(header(h, "date"));
     return item;
@@ -388,7 +389,7 @@ inline Inbox fetchHeadersForIds(const Config& config, std::vector<std::uint64_t>
     if (ids.size() > static_cast<std::size_t>(config.maxMessages)) ids.resize(config.maxMessages);
     std::string set;
     for (auto uid : ids) { if (!set.empty()) set += ','; set += std::to_string(uid); }
-    auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])", 16 * 1024 * 1024);
+    auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT SENDER)])", 16 * 1024 * 1024);
     // A batch FETCH needs the UID to attribute each literal to its message.
     for (const auto& record : parseFetch(raw)) if (record.hasLiteral && record.uid) inbox.items.push_back(makeMailItem(record));
     // UIDs returned by SEARCH can all disappear before FETCH runs; an empty
@@ -545,7 +546,7 @@ inline std::vector<MimePart> fetchBodyStructure(const Config& config, std::uint6
     return parts;
 }
 inline std::string fetchHeaderFields(const Config& config, std::uint64_t uid) {
-    auto command = "UID FETCH " + std::to_string(uid) + " (UID BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])";
+    auto command = "UID FETCH " + std::to_string(uid) + " (UID BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT SENDER)])";
     auto raw = requestImap(config, command, 262144);
     for (const auto& record : parseFetch(raw)) {
         if (record.uid && record.uid != uid) continue;

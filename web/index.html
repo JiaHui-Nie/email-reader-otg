@@ -105,6 +105,9 @@
     .empty { padding: 65px 24px; text-align: center; color: #8996a8; line-height: 1.9; }
     #subject { font-size: 23px; line-height: 1.5; overflow-wrap: anywhere; margin: 0 0 20px; }
     .meta { font-size: 13px; color: #718096; line-height: 1.9; overflow-wrap: anywhere; }
+    .meta .on-behalf { color: #8a97a8; font-size: 12px; }
+    .meta .addr-name { color: #111827; font-weight: 600; }
+    .meta .addr-address { color: #718096; }
     .tools { margin: 20px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
@@ -200,6 +203,8 @@
           <label class="field"><span data-i18n="bindAddress">监听地址</span><input id="cfgBind" type="text" data-i18n-placeholder="bindPlaceholder" placeholder="0.0.0.0（仅开启外部访问时生效）"></label>
           <label class="field"><span data-i18n="openBrowser">启动时自动打开浏览器</span><select id="cfgOpenBrowser"><option value="true" data-i18n="yes">是</option><option value="false" data-i18n="no">否</option></select></label>
           <label class="field"><span data-i18n="language">界面语言</span><select id="cfgLanguage"></select></label>
+          <label class="field"><span data-i18n="timezone">时间显示时区</span><select id="cfgTimezone"></select></label>
+          <label class="field"><span data-i18n="timeFormat">时间格式</span><input id="cfgTimeFormat" type="text" spellcheck="false" placeholder="YYYY-MM-DD HH:mm"></label>
         </div>
       </div>
       <div class="settings-section">
@@ -284,6 +289,142 @@ function buildLanguageOptions() {
   }
   select.value = languagePref;
 }
+/* 时间显示偏好：默认按浏览器时区与常用格式显示，可在设置中调整并保存在当前浏览器 */
+const TIMEZONE_KEY = 'email-reader-timezone', TIME_FORMAT_KEY = 'email-reader-time-format';
+const DEFAULT_TIME_FORMAT = 'YYYY-MM-DD HH:mm';
+const TIMEZONES = ['browser', 'utc', 'original'];
+let timezonePref = 'browser', timeFormatPref = DEFAULT_TIME_FORMAT;
+try { timezonePref = localStorage.getItem(TIMEZONE_KEY) || 'browser'; } catch (_) {}
+if (!TIMEZONES.includes(timezonePref)) timezonePref = 'browser';
+try { timeFormatPref = localStorage.getItem(TIME_FORMAT_KEY) || DEFAULT_TIME_FORMAT; } catch (_) {}
+if (!timeFormatPref.trim()) timeFormatPref = DEFAULT_TIME_FORMAT;
+function padNumber(value, length = 2) { return String(value).padStart(length, '0'); }
+function browserUtcOffset() {
+  const minutes = -new Date().getTimezoneOffset(), abs = Math.abs(minutes);
+  return 'UTC' + (minutes >= 0 ? '+' : '-') + padNumber(Math.floor(abs / 60)) + ':' + padNumber(abs % 60);
+}
+function buildTimezoneOptions() {
+  const select = $('cfgTimezone');
+  if (!select) return;
+  select.replaceChildren();
+  const options = [
+    ['browser', t('timezoneBrowser', {offset: browserUtcOffset()})],
+    ['utc', t('timezoneUtc')],
+    ['original', t('timezoneOriginal')]
+  ];
+  for (const [value, text] of options) {
+    const option = document.createElement('option');
+    option.value = value; option.textContent = text;
+    select.append(option);
+  }
+  select.value = timezonePref;
+}
+function buildTimeFormatInput() {
+  const input = $('cfgTimeFormat');
+  if (!input) return;
+  input.value = timeFormatPref;
+  input.title = t('timeFormatHint');
+}
+function datePartsInZone(value, timezone) {
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) return null;
+  if (timezone === 'utc') {
+    return {year: parsed.getUTCFullYear(), month: parsed.getUTCMonth() + 1, day: parsed.getUTCDate(),
+      hour: parsed.getUTCHours(), minute: parsed.getUTCMinutes(), second: parsed.getUTCSeconds()};
+  }
+  if (timezone === 'original') {
+    const match = /([+-])(\d{2}):?(\d{2})\s*(?:\([^)]*\))?\s*$/.exec(value);
+    let offset = null;
+    if (match) offset = (match[1] === '-' ? -1 : 1) * (parseInt(match[2], 10) * 60 + parseInt(match[3], 10));
+    else if (/\b(?:GMT|UTC|UT)\s*$/i.test(value)) offset = 0;
+    if (offset !== null) {
+      const shifted = new Date(parsed.getTime() + offset * 60000);
+      return {year: shifted.getUTCFullYear(), month: shifted.getUTCMonth() + 1, day: shifted.getUTCDate(),
+        hour: shifted.getUTCHours(), minute: shifted.getUTCMinutes(), second: shifted.getUTCSeconds()};
+    }
+  }
+  return {year: parsed.getFullYear(), month: parsed.getMonth() + 1, day: parsed.getDate(),
+    hour: parsed.getHours(), minute: parsed.getMinutes(), second: parsed.getSeconds()};
+}
+function formatDateTokens(parts, format) {
+  const hour12 = parts.hour % 12 || 12;
+  const tokens = {
+    YYYY: padNumber(parts.year, 4), yyyy: padNumber(parts.year, 4),
+    YY: padNumber(parts.year % 100), yy: padNumber(parts.year % 100),
+    MM: padNumber(parts.month), M: String(parts.month),
+    DD: padNumber(parts.day), dd: padNumber(parts.day), D: String(parts.day), d: String(parts.day),
+    HH: padNumber(parts.hour), H: String(parts.hour),
+    hh: padNumber(hour12), h: String(hour12),
+    mm: padNumber(parts.minute), m: String(parts.minute),
+    ss: padNumber(parts.second), s: String(parts.second),
+    A: parts.hour < 12 ? 'AM' : 'PM'
+  };
+  return format.replace(/yyyy|YYYY|yy|YY|MM|M|dd|DD|d|D|HH|H|hh|h|mm|m|ss|s|A/g, token => tokens[token] ?? token);
+}
+function formatMailDate(value, timezone = timezonePref, format = timeFormatPref) {
+  if (!value) return '';
+  const parts = datePartsInZone(value, timezone);
+  if (!parts) return value;
+  const pattern = format && format.trim() ? format : DEFAULT_TIME_FORMAT;
+  return formatDateTokens(parts, pattern);
+}
+function splitAddressList(value) {
+  const items = [];
+  let current = '', quoted = false, angle = false, escape = false;
+  for (const ch of value || '') {
+    if (escape) { current += ch; escape = false; continue; }
+    if (ch === '\\') { current += ch; escape = true; continue; }
+    if (ch === '"' && !angle) { quoted = !quoted; current += ch; continue; }
+    if (ch === '<' && !quoted) { angle = true; current += ch; continue; }
+    if (ch === '>' && !quoted) { angle = false; current += ch; continue; }
+    if (ch === ',' && !quoted && !angle) { if (current.trim()) items.push(current.trim()); current = ''; continue; }
+    current += ch;
+  }
+  if (current.trim()) items.push(current.trim());
+  return items;
+}
+function parseAddress(value) {
+  const text = (value || '').trim();
+  if (!text) return null;
+  const match = /^(.*?)\s*<([^<>]+)>\s*$/.exec(text);
+  if (match) {
+    let name = match[1].trim();
+    if (name.length >= 2 && name.startsWith('"') && name.endsWith('"')) name = name.slice(1, -1).replace(/\\(["\\])/g, '$1');
+    return {name, address: match[2].trim()};
+  }
+  return {name: '', address: text};
+}
+function appendAddressNodes(parent, value, fallback) {
+  const list = splitAddressList(value).map(parseAddress).filter(Boolean);
+  if (!list.length) { parent.append(document.createTextNode(fallback || '')); return; }
+  list.forEach((entry, index) => {
+    if (index) parent.append(document.createTextNode(', '));
+    const address = entry.address || '';
+    const at = address.lastIndexOf('@');
+    if (entry.name) {
+      parent.append(node('span', 'addr-name', entry.name), document.createTextNode(' '), node('span', 'addr-address', '<' + address + '>'));
+    } else if (at > 0) {
+      parent.append(node('span', 'addr-name', address.slice(0, at)), node('span', 'addr-address', address.slice(at)));
+    } else {
+      parent.append(node('span', 'addr-name', address));
+    }
+  });
+}
+function onBehalfNote(message) {
+  if (!message || !message.sender) return '';
+  const senders = splitAddressList(message.sender).map(parseAddress).filter(Boolean);
+  if (!senders.length) return '';
+  const fromAddresses = new Set(splitAddressList(message.from).map(parseAddress).filter(Boolean)
+    .map(item => (item.address || '').toLowerCase()).filter(Boolean));
+  const different = senders.some(item => {
+    const address = (item.address || '').toLowerCase();
+    return address && !fromAddresses.has(address);
+  });
+  if (!different) return '';
+  const senderText = senders.map(item => item.name ? `${item.name} <${item.address}>` : (item.address || item.name))
+    .filter(Boolean).join(', ');
+  return senderText ? t('sentOnBehalf', {sender: senderText}) : '';
+}
 function applyStaticTexts() {
   document.documentElement.lang = currentLang;
   document.title = t('appTitle');
@@ -292,6 +433,8 @@ function applyStaticTexts() {
   document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
   document.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
   buildLanguageOptions();
+  buildTimezoneOptions();
+  buildTimeFormatInput();
 }
 function rerenderUI() {
   applyStaticTexts();
@@ -677,6 +820,8 @@ function renderSettings() {
   settingsAccounts = accounts().map(acc => ({...acc}));
   if (!settingsAccounts.length) settingsAccounts = [{section: 'imap', account: ''}];
   if (!settingsAccounts.some(a => a.section === settingsTab)) settingsTab = settingsAccounts[0].section;
+  buildTimezoneOptions();
+  buildTimeFormatInput();
   renderSettingsTabs();
   renderSettingsCard();
 }
@@ -764,7 +909,7 @@ function createAccount() {
 }
 
 function renderList(messages) {
-  const signature = currentLang + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
+  const signature = currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
   if (signature === listSignature) return;
   listSignature = signature;
   $('list').replaceChildren();
@@ -772,7 +917,7 @@ function renderList(messages) {
   for (const message of messages) {
     const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
     button.type = 'button'; button.dataset.uid = message.uid;
-    button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', message.date));
+    button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', formatMailDate(message.date)));
     button.addEventListener('click', () => openMail(message.uid));
     $('list').append(button);
   }
@@ -1255,7 +1400,15 @@ function showMessage(message, mode) {
   $('reader').replaceChildren();
   const heading = node('h2', '', message.subject || t('noSubject')); heading.id = 'subject';
   const metadata = node('div', 'meta');
-  for (const text of [t('from') + message.from, t('to') + message.to, t('date') + message.date]) metadata.append(node('div', '', text));
+  const behalf = onBehalfNote(message);
+  if (behalf) metadata.append(node('div', 'on-behalf', behalf));
+  const fromLine = node('div');
+  fromLine.append(document.createTextNode(t('from')));
+  appendAddressNodes(fromLine, message.from, t('unknownSender'));
+  const toLine = node('div');
+  toLine.append(document.createTextNode(t('to')));
+  appendAddressNodes(toLine, message.to, '');
+  metadata.append(fromLine, toLine, node('div', '', t('date') + formatMailDate(message.date)));
   const tools = node('div', 'tools'), findBar = node('div', 'find-bar'), content = node('div');
   findInput = document.createElement('input');
   findInput.type = 'search'; findInput.placeholder = t('findInMessage'); findInput.setAttribute('aria-label', t('findInMessage'));
@@ -1371,6 +1524,19 @@ $('cfgLanguage').addEventListener('change', async event => {
   await ensurePack(currentLang);
   rerenderUI();
 });
+$('cfgTimezone').addEventListener('change', event => {
+  timezonePref = TIMEZONES.includes(event.target.value) ? event.target.value : 'browser';
+  try { localStorage.setItem(TIMEZONE_KEY, timezonePref); } catch (_) {}
+  rerenderUI();
+});
+$('cfgTimeFormat').addEventListener('change', event => {
+  const next = event.target.value.trim();
+  timeFormatPref = next || DEFAULT_TIME_FORMAT;
+  try { localStorage.setItem(TIME_FORMAT_KEY, timeFormatPref); } catch (_) {}
+  event.target.value = timeFormatPref;
+  rerenderUI();
+});
+$('cfgTimeFormat').addEventListener('keydown', event => { if (event.key === 'Enter') event.target.blur(); });
 $('newAccountConfirm').addEventListener('click', createAccount);
 $('newSectionName').addEventListener('keydown', event => { if (event.key === 'Enter') createAccount(); });
 $('newAccountCancel').addEventListener('click', () => { creatingAccount = false; $('newAccountRow').hidden = true; });
