@@ -8,14 +8,67 @@
     :root { color-scheme: light; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #243247; background: #f3f5f8; }
     * { box-sizing: border-box; }
     body { margin: 0; }
-    button { font: inherit; cursor: pointer; }
-    button:focus-visible { outline: 3px solid #82b7ff; outline-offset: 2px; }
-    header { padding: 22px 30px; border-bottom: 1px solid #e2e7ef; display: flex; align-items: center; gap: 20px; background: white; }
-    h1 { font-size: 21px; margin: 0 0 5px; color: #1f4d86; }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    button:focus-visible, input:focus-visible, select:focus-visible { outline: 3px solid #82b7ff; outline-offset: 2px; }
+    svg { width: 20px; height: 20px; flex: 0 0 20px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+    .app { display: flex; min-height: 100vh; }
+
+    /* 左侧可折叠侧栏 */
+    .sidebar { width: 236px; flex: 0 0 236px; background: #1d2c43; color: #dce6f4; display: flex; flex-direction: column; padding: 14px 10px 12px; transition: width .18s ease, flex-basis .18s ease; }
+    .sidebar.collapsed { width: 64px; flex-basis: 64px; }
+    .nav-icon { width: 40px; flex: 0 0 40px; display: flex; align-items: center; justify-content: center; }
+    .nav-row { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; color: inherit; padding: 10px 8px; border-radius: 9px; text-align: left; font-size: 14px; line-height: 1.3; }
+    .nav-row:hover { background: rgba(255,255,255,.09); }
+    .nav-row.active { background: #2b64a6; color: #fff; }
+    .nav-row:disabled { opacity: .5; cursor: default; }
+    .nav-row .label { flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .nav-row .badge { font-size: 11px; color: #9db2cf; }
+    .nav-row.active .badge { color: #d5e5fb; }
+    .sidebar.collapsed .nav-row { justify-content: center; padding: 10px 2px; }
+    .sidebar.collapsed .label, .sidebar.collapsed .badge, .sidebar.collapsed .caret { display: none; }
+
+    .account { position: relative; padding: 0 8px; margin-bottom: 10px; border-bottom: 1px solid rgba(255,255,255,.12); }
+    .account-main { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; color: inherit; padding: 10px 0 14px; text-align: left; }
+    .avatar { width: 40px; height: 28px; flex: 0 0 40px; border-radius: 8px; background: linear-gradient(135deg, #4c93e6, #2469b4); color: #fff; font-size: 12px; font-weight: 700; letter-spacing: .2px; display: flex; align-items: center; justify-content: center; overflow: hidden; padding: 0 3px; white-space: nowrap; box-shadow: 0 2px 8px rgba(0,0,0,.2); }
+    .account-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: #f2f7ff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .account-caret { width: 16px; height: 16px; flex: 0 0 16px; color: #9db2cf; display: flex; align-items: center; justify-content: center; }
+    .account-caret .caret { width: 16px; height: 16px; flex-basis: 16px; }
+    .account-caret:hover { color: #fff; }
+    .account-caret.open .caret { transform: rotate(180deg); }
+    .account-menu { position: absolute; top: 100%; left: 8px; right: 8px; z-index: 12; background: #273b59; border: 1px solid rgba(255,255,255,.16); border-radius: 9px; padding: 4px; box-shadow: 0 10px 26px rgba(0,0,0,.3); }
+    .account-menu[hidden] { display: none; }
+    .account-option { display: flex; align-items: center; gap: 8px; width: 100%; border: 0; background: transparent; color: #e2ecf9; padding: 7px 8px; border-radius: 6px; text-align: left; font-size: 12px; }
+    .account-option:hover { background: rgba(255,255,255,.1); }
+    .account-option.active { background: #2b64a6; color: #fff; }
+    .account-option .avatar { width: 32px; height: 22px; flex-basis: 32px; font-size: 10px; border-radius: 6px; }
+    .account-option .option-text { min-width: 0; flex: 1; }
+    .account-option .option-name { font-weight: 600; }
+    .account-option .option-mail { color: #a9bfd9; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .account-option.active .option-mail { color: #d5e5fb; }
+    .sidebar.collapsed .account { padding: 0 2px; }
+    .sidebar.collapsed .account-main { justify-content: center; padding: 10px 0; }
+    .sidebar.collapsed .account-name, .sidebar.collapsed .account-caret { display: none; }
+    .sidebar.collapsed .account-menu { display: none; }
+
+    .folders { flex: 1; overflow-y: auto; padding: 2px 0 8px; }
+    .folders-group { display: flex; flex-direction: column; gap: 2px; }
+    .subfolders { display: none; margin: 2px 0 4px 22px; padding-left: 8px; border-left: 1px solid rgba(255,255,255,.14); }
+    .subfolders.open { display: flex; flex-direction: column; gap: 1px; }
+    .subfolders .nav-row { font-size: 13px; padding: 8px 10px; color: #bfd0e6; }
+    .subfolders .nav-row svg { width: 17px; height: 17px; flex-basis: 17px; }
+    .subfolders .nav-row.active { color: #fff; }
+    .sidebar.collapsed .subfolders { display: none !important; }
+    .caret { width: 15px; height: 15px; flex: 0 0 15px; transition: transform .16s ease; color: #9db2cf; }
+    .my-folders.open .caret { transform: rotate(90deg); }
+    .sidebar-bottom { border-top: 1px solid rgba(255,255,255,.12); padding-top: 8px; display: flex; flex-direction: column; gap: 2px; }
+
+    /* 右侧内容区 */
+    .workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+    .content-header { padding: 16px 28px; border-bottom: 1px solid #e2e7ef; background: white; display: flex; align-items: center; gap: 20px; }
+    h1 { font-size: 20px; margin: 0 0 4px; color: #1f4d86; }
     .sub { color: #718096; font-size: 13px; overflow-wrap: anywhere; }
     .header-info { flex: 1; }
-    #refresh { background: #2469b4; color: white; border: 0; border-radius: 7px; padding: 9px 18px; }
-    #refresh:disabled { opacity: .55; cursor: default; }
     #notice { padding: 13px 20px; margin: 16px 22px 0; border-radius: 7px; background: #fff3db; border: 1px solid #efcf96; font-size: 14px; overflow-wrap: anywhere; }
     #notice[hidden] { display: none; }
     main { display: grid; grid-template-columns: 340px minmax(0,1fr); margin: 18px 22px 22px; border: 1px solid #e0e6ee; border-radius: 10px; overflow: hidden; background: white; min-height: 73vh; }
@@ -42,23 +95,167 @@
     iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
     #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; }
     [hidden] { display: none !important; }
-    @media(max-width: 800px) { header { padding: 18px; } main { grid-template-columns: 1fr; margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #list { max-height: 34vh; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
+    @media(max-width: 800px) { main { grid-template-columns: 1fr; margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #list { max-height: 34vh; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
+
+    /* 设置弹窗（界面预览） */
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(16, 28, 45, .48); display: flex; align-items: center; justify-content: center; z-index: 20; padding: 20px; }
+    .modal { background: #fff; border-radius: 12px; width: min(800px, 100%); max-height: 94vh; display: flex; flex-direction: column; box-shadow: 0 18px 50px rgba(0,0,0,.22); overflow: hidden; }
+    .modal-head { padding: 12px 22px; border-bottom: 1px solid #e2e7ef; display: flex; align-items: center; justify-content: space-between; }
+    .modal-head h2 { margin: 0; font-size: 18px; color: #1f4d86; }
+    .modal-close { background: transparent; border: 0; color: #718096; font-size: 22px; line-height: 1; padding: 4px 8px; border-radius: 6px; }
+    .modal-close:hover { background: #f0f3f8; }
+    .modal-body { padding: 12px 22px; overflow-y: auto; }
+    .modal-group { font-size: 12px; font-weight: 700; color: #718096; letter-spacing: .5px; margin: 0 0 7px; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
+    .field { display: flex; flex-direction: column; gap: 3px; font-size: 13px; color: #4a5b73; }
+    .field.full { grid-column: 1 / -1; }
+    .field input, .field select { font: inherit; font-size: 13px; color: #243247; padding: 5px 10px; border: 1px solid #d5dde8; border-radius: 6px; background: #fff; }
+    .field input:read-only { background: #f6f8fb; color: #61718a; }
+    .settings-section { margin-bottom: 14px; }
+    .tabs { display: flex; align-items: center; gap: 6px; border-bottom: 1px solid #e2e7ef; margin-bottom: 10px; flex-wrap: wrap; }
+    .tab { border: 1px solid transparent; background: transparent; color: #61718a; border-radius: 7px 7px 0 0; padding: 7px 14px; font-size: 13px; }
+    .tab:hover { color: #1f5da1; }
+    .tab.active { background: #eef4fc; color: #1f5da1; border-color: #cfdff4; font-weight: 600; }
+    .tab-add { border: 1px dashed #c5d2e2; background: #fff; color: #436284; border-radius: 7px; padding: 4px 10px; font-size: 13px; }
+    .tab-add:hover { background: #f3f7fc; }
+    .account-card { margin-left: 16px; padding: 11px 16px; border: 1px solid #dfe6ef; border-left: 3px solid #2469b4; border-radius: 8px; background: #fbfcfe; }
+    .account-card .card-title { font-size: 12px; color: #718096; margin: 0 0 8px; }
+    .account-card .form-grid + .card-divider { border-top: 1px dashed #dde5ef; margin: 10px 0; }
+    .new-account-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px 16px; font-size: 13px; color: #4a5b73; }
+    .new-account-row input { font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid #d5dde8; border-radius: 6px; width: 200px; }
+    .modal-note { font-size: 12px; color: #8996a8; line-height: 1.5; }
+    .modal-foot { padding: 10px 22px; border-top: 1px solid #e2e7ef; display: flex; justify-content: flex-end; gap: 10px; align-items: center; }
+    .btn-primary { background: #2469b4; color: #fff; border: 0; border-radius: 7px; padding: 9px 18px; }
+    .btn-ghost { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 7px; padding: 9px 18px; }
   </style>
 </head>
 <body>
-<header>
-  <div class="header-info"><h1>本地邮箱</h1><div class="sub" id="account">正在连接本地服务…</div></div>
-  <button id="refresh" type="button">刷新收件箱</button>
-</header>
-<div id="notice" role="status" hidden></div>
-<main>
-  <aside><div class="list-title" id="count">收件箱</div><div id="list"><div class="empty">正在加载…</div></div></aside>
-  <section id="reader" aria-live="polite"><div class="empty">选择一封邮件，即可查看正文。<br>邮件内容仅供阅读。</div></section>
-</main>
+<div class="app">
+  <nav class="sidebar" id="sidebar" aria-label="侧栏导航">
+    <div class="account" id="accountBox"></div>
+    <div class="folders" id="folders"></div>
+    <div class="sidebar-bottom" id="sidebarBottom"></div>
+  </nav>
+  <div class="workspace">
+    <div class="content-header"><div class="header-info"><h1 id="folderTitle" data-i18n="inbox">收件箱</h1><div class="sub" id="accountStatus">正在连接本地服务…</div></div></div>
+    <div id="notice" role="status" hidden></div>
+    <main>
+      <aside><div class="list-title" id="count" data-i18n="inbox">收件箱</div><div id="list"><div class="empty" data-i18n="loading">正在加载…</div></div></aside>
+      <section id="reader" aria-live="polite"><div class="empty" data-i18n-html="readerEmptyHtml">选择一封邮件，即可查看正文。<br>邮件内容仅供阅读。</div></section>
+    </main>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="settingsModal" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+    <div class="modal-head"><h2 id="settingsTitle" data-i18n="settings">设置</h2><button class="modal-close" id="settingsClose" type="button" data-i18n-title="close" aria-label="关闭">&times;</button></div>
+    <div class="modal-body">
+      <div class="settings-section">
+        <div class="modal-group" data-i18n="localService">本地服务</div>
+        <div class="form-grid">
+          <label class="field"><span data-i18n="webPort">网页端口</span><input id="cfgHttpPort" type="text" placeholder="8080"></label>
+          <label class="field"><span data-i18n="allowRemote">允许外部访问</span><select id="cfgRemote"><option value="false" data-i18n="remoteNo">否（默认，仅本机）</option><option value="true" data-i18n="yes">是</option></select></label>
+          <label class="field"><span data-i18n="openBrowser">启动时自动打开浏览器</span><select id="cfgOpenBrowser"><option value="true" data-i18n="yes">是</option><option value="false" data-i18n="no">否</option></select></label>
+          <label class="field"><span data-i18n="language">界面语言</span><select id="cfgLanguage"></select></label>
+        </div>
+      </div>
+      <div class="settings-section">
+        <div class="modal-group" data-i18n="mailAccounts">邮箱账户</div>
+        <div class="tabs" id="accountTabs"></div>
+        <div class="new-account-row" id="newAccountRow" hidden>
+          <span data-i18n="newSectionName">新 section 命名</span>
+          <input id="newSectionName" type="text" data-i18n-placeholder="newSectionPlaceholder" placeholder="例如 Gmail">
+          <button class="btn-primary" id="newAccountConfirm" type="button" data-i18n="create">新建</button>
+          <button class="btn-ghost" id="newAccountCancel" type="button" data-i18n="cancel">取消</button>
+        </div>
+        <div class="account-card" id="accountCard"></div>
+      </div>
+      <div class="modal-note" data-i18n="settingsPreviewNote">设置界面为样式预览，保存与配置热更新尚未接入；修改 config.ini 后需重启程序。</div>
+    </div>
+    <div class="modal-foot"><button class="btn-ghost" id="settingsCancel" type="button" data-i18n="cancel">取消</button><button class="btn-primary" id="settingsSave" type="button" data-i18n="saveSettings">保存设置</button></div>
+  </div>
+</div>
+
 <script>
 'use strict';
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
+let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfoldersOpen = false;
+
+/* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
+const LANG_KEY = 'email-reader-lang';
+let i18nManifest = [], i18nPacks = {}, currentLang = 'en';
+let languagePref = 'auto';
+try { languagePref = localStorage.getItem(LANG_KEY) || 'auto'; } catch (_) {}
+function detectLanguage() {
+  const langs = navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language || 'en'];
+  const supported = i18nManifest.map(entry => entry.code);
+  for (const lang of langs) {
+    const exact = supported.find(code => code.toLowerCase() === lang.toLowerCase());
+    if (exact) return exact;
+    const base = lang.toLowerCase().split('-')[0];
+    const prefix = supported.find(code => code.toLowerCase().split('-')[0] === base);
+    if (prefix) return prefix;
+  }
+  if (langs.some(lang => /^zh/i.test(lang)) && supported.includes('zh-CN')) return 'zh-CN';
+  return supported[0] || 'en';
+}
+function resolveLanguage(pref) {
+  const supported = i18nManifest.map(entry => entry.code);
+  return supported.includes(pref) ? pref : detectLanguage();
+}
+function t(key, vars) {
+  let text = i18nPacks[currentLang]?.[key] ?? i18nPacks['zh-CN']?.[key] ?? key;
+  if (vars) for (const [k, v] of Object.entries(vars)) text = text.replaceAll('{' + k + '}', String(v));
+  return text;
+}
+async function ensurePack(code) {
+  if (i18nPacks[code]) return;
+  try { i18nPacks[code] = await api('/api/i18n/' + encodeURIComponent(code)); }
+  catch (_) { i18nPacks[code] = {}; }
+}
+async function loadI18n() {
+  try {
+    const manifest = await api('/api/i18n/manifest');
+    if (Array.isArray(manifest)) i18nManifest = manifest;
+  } catch (_) {}
+  currentLang = resolveLanguage(languagePref);
+  await ensurePack(currentLang);
+  if (!i18nPacks['zh-CN']) await ensurePack('zh-CN');
+}
+function buildLanguageOptions() {
+  const select = $('cfgLanguage');
+  select.replaceChildren();
+  const auto = document.createElement('option');
+  auto.value = 'auto'; auto.textContent = t('languageAuto');
+  select.append(auto);
+  for (const entry of i18nManifest) {
+    const opt = document.createElement('option');
+    opt.value = entry.code; opt.textContent = entry.label || entry.code;
+    select.append(opt);
+  }
+  select.value = languagePref;
+}
+function applyStaticTexts() {
+  document.documentElement.lang = currentLang;
+  document.title = t('appTitle');
+  document.querySelectorAll('[data-i18n]').forEach(el => { el.textContent = t(el.dataset.i18n); });
+  document.querySelectorAll('[data-i18n-title]').forEach(el => { el.title = t(el.dataset.i18nTitle); });
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(el => { el.placeholder = t(el.dataset.i18nPlaceholder); });
+  document.querySelectorAll('[data-i18n-html]').forEach(el => { el.innerHTML = t(el.dataset.i18nHtml); });
+  buildLanguageOptions();
+}
+function rerenderUI() {
+  applyStaticTexts();
+  accountBoxSignature = ''; listSignature = '';
+  buildSidebar();
+  updateAccount();
+  renderStatus();
+  renderList(state ? state.messages : []);
+  if (lastMessage) showMessage(lastMessage, messageMode);
+  if (!$('settingsModal').hidden) renderSettings();
+}
+
 function node(tag, className, text) {
   const el = document.createElement(tag);
   if (className) el.className = className;
@@ -72,32 +269,302 @@ async function api(path, options) {
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
 }
+
+/* 侧栏图标与结构 */
+const icon = {
+  inbox: '<svg viewBox="0 0 24 24"><path d="M4 13h4l2 3h4l2-3h4"/><path d="M4 13V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v7"/><path d="M4 13v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>',
+  sent: '<svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>',
+  draft: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>',
+  trash: '<svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>',
+  folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
+  caret: '<svg class="caret" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
+  down: '<svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
+  refresh: '<svg viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.6-6.4"/><path d="M21 3v6h-6"/></svg>',
+  settings: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.9-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.9.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.9 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.9.3H10a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.9-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.9V10a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>',
+  collapse: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m16 9-3 3 3 3"/></svg>',
+  expand: '<svg viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path d="m14 9 3 3-3 3"/></svg>'
+};
+function navRow(iconName, label, title, options = {}) {
+  const button = node('button', 'nav-row' + (options.active ? ' active' : ''));
+  button.type = 'button';
+  button.title = title || label;
+  const slot = node('span', 'nav-icon');
+  slot.innerHTML = icon[iconName];
+  button.append(slot, node('span', 'label', label));
+  if (options.badge) button.append(node('span', 'badge', options.badge));
+  if (options.caret) button.insertAdjacentHTML('beforeend', icon.caret);
+  if (options.id) button.id = options.id;
+  return button;
+}
+
+/* 账户命名：非默认 section 取 section 名，默认 imap 才取邮箱域名 */
+function sectionName(acc) {
+  if (!acc || !acc.section || acc.section === 'imap') return t('defaultAccount');
+  return acc.section.replace(/^imap[._-]/i, '') || acc.section;
+}
+function avatarLabel(acc) {
+  if (!acc) return '?';
+  if (acc.section && acc.section !== 'imap') return sectionName(acc).slice(0, 8) || '?';
+  const domain = (acc.account || '').includes('@') ? acc.account.split('@')[1].split('.')[0].toUpperCase() : '';
+  return domain.slice(0, 8) || '?';
+}
+function accounts() {
+  if (state && Array.isArray(state.accounts) && state.accounts.length) return state.accounts;
+  return state && state.configured ? [{section: 'imap', account: state.account, mailbox: state.mailbox, refresh_interval: state.refresh_interval, max_messages: state.max_messages}] : [];
+}
+let activeSection = null, accountMenuOpen = false, accountBoxSignature = '';
+function activeAccount() {
+  const list = accounts();
+  return list.find(a => a.section === activeSection) || list[0] || null;
+}
+function renderAccountBox() {
+  const list = accounts(), current = activeAccount();
+  if (!list.length) accountMenuOpen = false;
+  const signature = JSON.stringify(list) + '|' + (current ? current.section : '') + '|' + currentLang + '|' + accountMenuOpen;
+  if (signature === accountBoxSignature && $('accountBox').childElementCount) return;
+  accountBoxSignature = signature;
+  const box = $('accountBox');
+  box.replaceChildren();
+  const main = node('button', 'account-main');
+  main.type = 'button';
+  main.title = current ? `${sectionName(current)} · ${current.account || t('noAccount')}` : `${t('unconfiguredShort')} · config.ini`;
+  const slot = node('span', 'nav-icon');
+  const avatar = node('div', 'avatar', avatarLabel(current));
+  avatar.title = main.title;
+  slot.append(avatar);
+  main.append(slot, node('div', 'account-name', current ? (current.account || sectionName(current)) : t('unconfiguredShort')));
+  if (list.length > 1) {
+    const caret = node('span', 'account-caret' + (accountMenuOpen ? ' open' : ''));
+    caret.innerHTML = icon.down;
+    caret.title = t('switchAccount');
+    caret.addEventListener('click', event => { event.stopPropagation(); toggleAccountMenu(); });
+    main.addEventListener('click', toggleAccountMenu);
+    main.append(caret);
+  }
+  box.append(main);
+  const menu = node('div', 'account-menu'); menu.id = 'accountMenu'; menu.hidden = !accountMenuOpen;
+  for (const acc of list) {
+    const option = node('button', 'account-option' + (acc === current ? ' active' : ''));
+    option.type = 'button';
+    option.title = `${sectionName(acc)} · ${acc.account || t('noAccount')}`;
+    const optionAvatar = node('div', 'avatar', avatarLabel(acc));
+    const text = node('div', 'option-text');
+    text.append(node('div', 'option-name', sectionName(acc)), node('div', 'option-mail', acc.account || t('noAccount')));
+    option.append(optionAvatar, text);
+    option.addEventListener('click', () => { activeSection = acc.section; closeAccountMenu(); renderAccountBox(); updateAccount(); });
+    menu.append(option);
+  }
+  box.append(menu);
+}
+function toggleAccountMenu() {
+  accountMenuOpen = !accountMenuOpen && accounts().length > 1;
+  const menu = $('accountMenu');
+  if (menu) menu.hidden = !accountMenuOpen;
+  const caret = $('accountBox').querySelector('.account-caret');
+  if (caret) caret.classList.toggle('open', accountMenuOpen);
+}
+function closeAccountMenu() {
+  if (!accountMenuOpen) return;
+  accountMenuOpen = false;
+  const menu = $('accountMenu');
+  if (menu) menu.hidden = true;
+  const caret = $('accountBox').querySelector('.account-caret');
+  if (caret) caret.classList.remove('open');
+}
+function updateAccount() {
+  const acc = activeAccount();
+  renderAccountBox();
+  $('accountStatus').textContent = state && state.configured
+    ? t('statusTemplate', {
+        account: acc ? (acc.account || sectionName(acc)) : state.account,
+        mailbox: acc ? (acc.mailbox || state.mailbox) : state.mailbox,
+        interval: acc ? (acc.refresh_interval ?? state.refresh_interval) : state.refresh_interval,
+        status: state.refreshing ? t('refreshing') : (state.last_success ? t('lastSuccess', {time: state.last_success}) : t('waitingFirst'))
+      })
+    : t('unconfiguredStatus');
+}
+let collapsed = false;
+const folderLabels = {
+  INBOX: 'inbox', Sent: 'sent', Drafts: 'draft', Trash: 'trash'
+};
+function buildSidebar() {
+  const folders = $('folders');
+  folders.replaceChildren();
+  const group = node('div', 'folders-group');
+  for (const [iconName, key, folder] of [['inbox', 'inbox', 'INBOX'], ['sent', 'sent', 'Sent'], ['draft', 'draft', 'Drafts'], ['trash', 'trash', 'Trash']]) {
+    const label = t(key);
+    const row = navRow(iconName, label, label, {active: folder === activeFolder});
+    row.dataset.folder = folder;
+    row.addEventListener('click', () => chooseFolder(row, label));
+    group.append(row);
+  }
+  const my = navRow('folder', t('myFolders'), t('myFolders'), {caret: true});
+  my.classList.add('my-folders');
+  my.classList.toggle('open', subfoldersOpen);
+  my.addEventListener('click', () => { subfoldersOpen = !subfoldersOpen; my.classList.toggle('open', subfoldersOpen); $('subfolders').classList.toggle('open', subfoldersOpen); });
+  group.append(my);
+  const subs = node('div', 'subfolders' + (subfoldersOpen ? ' open' : '')); subs.id = 'subfolders';
+  for (const [label, key] of [[t('subWork'), 'subWork'], [t('subProjects'), 'subProjects'], [t('subArchive'), 'subArchive'], [t('subBilling'), 'subBilling']]) {
+    const row = navRow('folder', label, t('myFolders') + ' / ' + label);
+    row.addEventListener('click', () => chooseFolder(row, label));
+    subs.append(row);
+  }
+  group.append(subs);
+  folders.append(group);
+
+  const bottom = $('sidebarBottom');
+  bottom.replaceChildren();
+  const refresh = navRow('refresh', t('refresh'), t('refreshInbox'), {id: 'refresh'});
+  refresh.addEventListener('click', refreshInbox);
+  const settings = navRow('settings', t('settings'), t('settings'), {id: 'settings'});
+  settings.addEventListener('click', () => { $('settingsModal').hidden = false; renderSettings(); });
+  const toggle = navRow('collapse', collapsed ? t('expand') : t('collapse'), collapsed ? t('expandSidebar') : t('collapseSidebar'), {id: 'toggle'});
+  toggle.addEventListener('click', toggleSidebar);
+  bottom.append(refresh, settings, toggle);
+  syncSidebarState();
+}
+function chooseFolder(row, label) {
+  activeFolder = row.dataset.folder || label;
+  document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
+  $('folderTitle').textContent = label;
+  $('count').textContent = activeFolder === 'INBOX' ? t('inbox') : label;
+  if (activeFolder !== 'INBOX') notice(t('noticeFolderPreview', {label}));
+  else if (state) renderStatus();
+  else notice('');
+}
+function toggleSidebar() {
+  collapsed = !collapsed;
+  $('sidebar').classList.toggle('collapsed', collapsed);
+  syncSidebarState();
+}
+function syncSidebarState() {
+  const toggle = $('toggle');
+  toggle.innerHTML = '<span class="nav-icon">' + (collapsed ? icon.expand : icon.collapse) + '</span><span class="label">' + (collapsed ? t('expand') : t('collapse')) + '</span>';
+  toggle.title = collapsed ? t('expandSidebar') : t('collapseSidebar');
+}
+
+/* 设置界面（样式预览） */
+let settingsAccounts = [], settingsTab = 'imap', creatingAccount = false;
+function renderSettings() {
+  settingsAccounts = accounts().map(acc => ({...acc}));
+  if (!settingsAccounts.length) settingsAccounts = [{section: 'imap', account: ''}];
+  if (!settingsAccounts.some(a => a.section === settingsTab)) settingsTab = settingsAccounts[0].section;
+  renderSettingsTabs();
+  renderSettingsCard();
+}
+function renderSettingsTabs() {
+  const tabs = $('accountTabs');
+  tabs.replaceChildren();
+  for (const acc of settingsAccounts) {
+    const tab = node('button', 'tab' + (acc.section === settingsTab ? ' active' : ''), sectionName(acc));
+    tab.type = 'button';
+    tab.title = acc.section + (acc.account ? ' · ' + acc.account : '');
+    tab.addEventListener('click', () => { settingsTab = acc.section; creatingAccount = false; renderSettingsTabs(); renderSettingsCard(); });
+    tabs.append(tab);
+  }
+  const add = node('button', 'tab-add', '+');
+  add.type = 'button'; add.title = t('create');
+  add.addEventListener('click', () => {
+    creatingAccount = !creatingAccount;
+    $('newAccountRow').hidden = !creatingAccount;
+    if (creatingAccount) $('newSectionName').focus();
+  });
+  tabs.append(add);
+  $('newAccountRow').hidden = !creatingAccount;
+}
+function field(labelText, id, value, placeholder, full = false, type = 'text') {
+  const wrap = node('label', 'field' + (full ? ' full' : ''), labelText);
+  const input = document.createElement('input');
+  input.id = id; input.type = type; input.value = value || ''; input.placeholder = placeholder || '';
+  wrap.append(input);
+  return wrap;
+}
+function selectField(labelText, id, value, options) {
+  const wrap = node('label', 'field', labelText);
+  const select = document.createElement('select'); select.id = id;
+  for (const [optValue, text] of options) {
+    const opt = document.createElement('option'); opt.value = optValue; opt.textContent = text;
+    if (String(optValue) === String(value)) opt.selected = true;
+    select.append(opt);
+  }
+  wrap.append(select);
+  return wrap;
+}
+function renderSettingsCard() {
+  const card = $('accountCard');
+  card.replaceChildren();
+  const acc = settingsAccounts.find(a => a.section === settingsTab) || settingsAccounts[0];
+  card.append(node('div', 'card-title', t('cardTitle', {section: acc.section === 'imap' ? '' : acc.section.replace(/^imap[._-]/i, '') || acc.section, tab: sectionName(acc)})));
+  const grid1 = node('div', 'form-grid');
+  grid1.append(
+    field(t('imapServer'), 'cfgServer', acc.server, 'imap.example.com'),
+    field(t('port'), 'cfgPort', acc.port, '993'),
+    field(t('mailboxAccount'), 'cfgUsername', acc.account, 'name@example.com', true),
+    field(t('password'), 'cfgPassword', '', t('passwordPlaceholder'), true, 'password'),
+    selectField(t('security'), 'cfgSecurity', acc.security || 'ssl', [['ssl', t('ssl')], ['starttls', t('starttls')], ['none', t('none')]]),
+    field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder'))
+  );
+  card.append(grid1, node('div', 'card-divider'));
+  const grid2 = node('div', 'form-grid');
+  grid2.append(
+    field(t('refreshInterval'), 'cfgInterval', acc.refresh_interval, '30'),
+    field(t('maxMessages'), 'cfgMaxMessages', acc.max_messages, '50'),
+    field(t('maxMb'), 'cfgMaxMb', acc.max_message_mb, '20'),
+    field(t('timeout'), 'cfgTimeout', acc.timeout, '30'),
+    selectField(t('remoteImages'), 'cfgRemoteImages', acc.load_remote_images === true ? 'true' : 'false', [['false', t('remoteImagesNo')], ['true', t('yes')]]),
+    selectField(t('idle'), 'cfgIdle', acc.idle === true ? 'true' : 'false', [['false', t('idleNo')], ['true', t('idleYes')]])
+  );
+  card.append(grid2);
+}
+function createAccount() {
+  const input = $('newSectionName');
+  const name = input.value.trim();
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) { notice(t('noticeSectionChars')); return; }
+  if (name.toLowerCase() === 'imap') { notice(t('noticeReserved')); return; }
+  if (settingsAccounts.some(a => a.section === name)) { notice(t('noticeExists', {name})); return; }
+  settingsAccounts.push({section: name, account: ''});
+  settingsTab = name;
+  creatingAccount = false;
+  input.value = '';
+  notice('');
+  renderSettingsTabs();
+  renderSettingsCard();
+}
+
 function renderList(messages) {
-  const signature = JSON.stringify(messages);
+  const signature = currentLang + '|' + selected + '|' + JSON.stringify(messages);
   if (signature === listSignature) return;
   listSignature = signature;
   $('list').replaceChildren();
-  if (!messages.length) { $('list').append(node('div', 'empty', state.configured ? (state.refreshing ? '正在读取邮箱…' : '暂无邮件') : '请先填写 config.ini')); return; }
+  if (!messages.length) { $('list').append(node('div', 'empty', state && state.configured ? (state.refreshing ? t('readingMailbox') : t('noMessages')) : t('fillConfig'))); return; }
   for (const message of messages) {
     const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
     button.type = 'button'; button.dataset.uid = message.uid;
-    button.append(node('div', 'sender', message.from || '未知发件人'), node('div', 'subject', message.subject || '（无主题）'), node('div', 'date', message.date));
+    button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', message.date));
     button.addEventListener('click', () => openMail(message.uid));
     $('list').append(button);
   }
+}
+function renderStatus() {
+  if (!state) return;
+  updateAccount();
+  $('count').textContent = activeFolder === 'INBOX'
+    ? t('countTemplate', {total: state.total, extra: state.total > state.max_messages ? t('countExtra', {n: state.max_messages}) : ''})
+    : $('folderTitle').textContent;
+  $('refresh').disabled = !state.configured || state.refreshing;
+  const refreshLabel = state.refreshing ? t('refreshing') : t('refresh');
+  $('refresh').querySelector('.label').textContent = refreshLabel;
+  $('refresh').title = t('refreshInbox');
+  notice(!state.configured ? t('noticeUnconfigured') : state.error ? t('noticeError', {error: state.error}) : '');
 }
 async function poll() {
   if (polling) return;
   polling = true;
   try {
     state = await api('/api/messages');
-    $('account').textContent = state.configured ? `${state.account} · ${state.mailbox} · 最小刷新间隔 ${state.refresh_interval} 秒 · ${state.refreshing ? '正在刷新…' : (state.last_success ? '上次成功 ' + state.last_success : '等待首次读取')}` : '尚未配置邮箱 · 编辑程序同目录的 config.ini 后重新启动';
-    $('count').textContent = `收件箱 · ${state.total} 封${state.total > state.max_messages ? '（显示最新 ' + state.max_messages + ' 封）' : ''}`;
-    $('refresh').disabled = !state.configured || state.refreshing;
-    $('refresh').textContent = state.refreshing ? '正在刷新…' : '刷新收件箱';
-    notice(!state.configured ? '请在 config.ini 的 [imap] 中填写 server、username、password，并重新启动程序。密码填写邮箱提供的 IMAP 授权码或应用专用密码。' : state.error ? `读取失败：${state.error}。达到最小刷新间隔后会自动重试。` : '');
+    renderStatus();
     renderList(state.messages);
-  } catch (error) { notice('无法连接本地服务，请确认控制台中的程序仍在运行。' + error.message); }
+  } catch (error) { notice(t('noticeService') + ' ' + error.message); }
   finally { polling = false; }
 }
 function linkHref(value) {
@@ -196,8 +663,8 @@ function safeHtml(html, images = []) {
       if (discard.has(child.tagName)) { child.remove(); continue; }
       if (child.tagName === 'IMG') {
         const source = imageSource(child.getAttribute('src'));
-        const alt = child.getAttribute('alt') || '邮件图片';
-        if (!source) { child.replaceWith(document.createTextNode(`[图片：${alt}]`)); continue; }
+        const alt = child.getAttribute('alt') || t('defaultImageAlt');
+        if (!source) { child.replaceWith(document.createTextNode(t('imageAlt', {alt}))); continue; }
         cleanAttributes(child);
         child.setAttribute('src', source);
         child.setAttribute('alt', alt);
@@ -246,47 +713,69 @@ function plainTextNode(text) {
   pre.append(document.createTextNode(text.slice(last)));
   return pre;
 }
-function showMessage(message) {
+function showMessage(message, mode) {
+  lastMessage = message;
+  messageMode = mode || (message.text ? 'text' : message.html ? 'html' : 'text');
   $('reader').replaceChildren();
-  const heading = node('h2', '', message.subject || '（无主题）'); heading.id = 'subject';
+  const heading = node('h2', '', message.subject || t('noSubject')); heading.id = 'subject';
   const metadata = node('div', 'meta');
-  for (const text of [`发件人：${message.from}`, `收件人：${message.to}`, `时间：${message.date}`]) metadata.append(node('div', '', text));
+  for (const text of [t('from') + message.from, t('to') + message.to, t('date') + message.date]) metadata.append(node('div', '', text));
   const tools = node('div', 'tools'), content = node('div');
-  const plain = node('button', '', '纯文本'), html = node('button', '', 'HTML 正文');
+  const plain = node('button', '', t('plainText')), html = node('button', '', t('htmlBody'));
   plain.type = html.type = 'button';
   plain.hidden = !message.text; html.hidden = !message.html;
-  function view(mode) {
+  function view(m) {
+    messageMode = m;
     content.replaceChildren();
-    plain.classList.toggle('active', mode === 'text'); html.classList.toggle('active', mode === 'html');
-    if (mode === 'html') {
+    plain.classList.toggle('active', m === 'text'); html.classList.toggle('active', m === 'html');
+    if (m === 'html') {
       const frame = document.createElement('iframe');
-      frame.title = '邮件 HTML 正文'; frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
+      frame.title = t('mailHtmlTitle'); frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
       frame.srcdoc = safeHtml(message.html, message.images); content.append(frame);
-    } else content.append(plainTextNode(message.text || '这封邮件没有可显示的文字正文。'));
+    } else content.append(plainTextNode(message.text || t('noTextBody')));
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, node('span', 'hint', '只读 · 显示图片（含外链）· 链接在新标签页打开'));
+  tools.append(plain, html, node('span', 'hint', t('readerHint')));
   $('reader').append(heading, metadata, tools, content);
-  if (message.attachments.length) { const attachments = node('div', '', '附件（仅列出名称）：' + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
-  view(message.text ? 'text' : message.html ? 'html' : 'text');
+  if (message.attachments.length) { const attachments = node('div', '', t('attachments') + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
+  view(messageMode);
 }
 async function openMail(uid) {
   selected = uid;
   const version = ++selectionVersion;
   document.querySelectorAll('.mail').forEach(button => button.classList.toggle('selected', button.dataset.uid === uid));
-  $('reader').replaceChildren(node('div', 'empty', '正在读取邮件正文…'));
+  $('reader').replaceChildren(node('div', 'empty', t('loadingMessage')));
   try {
     const message = await api('/api/message/' + encodeURIComponent(uid));
     if (version !== selectionVersion) return;
     showMessage(message);
-  } catch (error) { if (version === selectionVersion) $('reader').replaceChildren(node('div', 'empty', '读取失败：' + error.message)); }
+  } catch (error) { if (version === selectionVersion) $('reader').replaceChildren(node('div', 'empty', t('loadFailed', {error: error.message}))); }
 }
-$('refresh').addEventListener('click', async () => {
+async function refreshInbox() {
   $('refresh').disabled = true;
   try { await api('/api/refresh', {method: 'POST'}); await poll(); }
   catch (error) { notice(error.message); $('refresh').disabled = false; }
+}
+$('settingsClose').addEventListener('click', () => { $('settingsModal').hidden = true; });
+$('settingsCancel').addEventListener('click', () => { $('settingsModal').hidden = true; });
+$('settingsSave').addEventListener('click', () => { $('settingsModal').hidden = true; notice(t('noticeSavePreview')); });
+$('cfgLanguage').addEventListener('change', async event => {
+  languagePref = event.target.value;
+  try { localStorage.setItem(LANG_KEY, languagePref); } catch (_) {}
+  currentLang = resolveLanguage(languagePref);
+  await ensurePack(currentLang);
+  rerenderUI();
 });
+$('newAccountConfirm').addEventListener('click', createAccount);
+$('newSectionName').addEventListener('keydown', event => { if (event.key === 'Enter') createAccount(); });
+$('newAccountCancel').addEventListener('click', () => { creatingAccount = false; $('newAccountRow').hidden = true; });
+$('settingsModal').addEventListener('click', event => { if (event.target === $('settingsModal')) $('settingsModal').hidden = true; });
+document.addEventListener('click', event => { if (!$('accountBox').contains(event.target)) closeAccountMenu(); });
+document.addEventListener('keydown', event => { if (event.key === 'Escape') { $('settingsModal').hidden = true; closeAccountMenu(); } });
+
+buildSidebar();
 poll(); setInterval(poll, 2000);
+loadI18n().then(rerenderUI);
 </script>
 </body>
 </html>
