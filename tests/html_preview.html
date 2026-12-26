@@ -275,21 +275,23 @@ appFrame.addEventListener('load', async () => {
     check(fidelityAllowed.html.includes('img-src data: http: https:'), '高保真模式仍可按配置放开外链图片');
     check(!app.safeHtml(fidelitySource).includes('cdn.invalid') && !app.safeHtml(fidelitySource).includes('<svg'),
       '默认模式继续保持外链样式、字体、SVG 与条件注释全部清理');
-    // 侧栏：已删除邮件、垃圾邮件单独显示；多级文件夹按服务器分隔符构造成可折叠目录树
+    // 侧栏：系统文件夹单独显示；其余服务器文件夹直接列在顶层，服务器自带的多级目录保留为可折叠树
     const folderDoc = app.document;
     const folderReady = await waitFor(() => {
       const rows = Array.from(folderDoc.querySelectorAll('#folders .folders-group > .nav-row'));
-      return rows.length === 6 && rows.some(row => row.dataset.folder === '&XfJSIJZkkK5O9g-');
+      return rows.length === 5 && rows.some(row => row.dataset.folder === '&XfJSIJZkkK5O9g-');
     });
     check(folderReady, '侧栏加载服务器文件夹列表');
     let topRows = Array.from(folderDoc.querySelectorAll('#folders .folders-group > .nav-row'));
-    const topFolders = topRows.filter(row => !row.classList.contains('my-folders')).map(row => row.dataset.folder);
+    const topFolders = topRows.map(row => row.dataset.folder);
     check(JSON.stringify(topFolders) === JSON.stringify(['INBOX', 'Sent', 'Drafts', '&XfJSIJZkkK5O9g-', 'Spam']),
-      '已删除邮件与垃圾邮件单独列为顶层入口，不归入我的文件夹');
+      '已删除邮件与垃圾邮件单独列为顶层入口，不归入其他分组');
     check(topRows[3].querySelector('.label').textContent !== '&XfJSIJZkkK5O9g-'
       && topRows[4].querySelector('.label').textContent !== 'Spam', '特殊用途属性与名称回退用于识别已删除和垃圾邮件');
     let sub = folderDoc.getElementById('subfolders');
-    check(sub && !sub.classList.contains('open'), '“我的文件夹”默认折叠');
+    check(sub && app.getComputedStyle(sub).display === 'flex'
+      && !folderDoc.querySelector('.my-folders'),
+      '自定义文件夹直接显示在侧栏顶层，没有“我的文件夹”折叠分组');
     let treeRows = Array.from(sub.querySelectorAll('.tree-row'));
     const treeLabels = treeRows.map(row => row.querySelector('.nav-row .label').textContent);
     check(JSON.stringify(treeLabels) === JSON.stringify(['Work', 'Projects', '2026', '测试', 'Sent']),
@@ -307,9 +309,10 @@ appFrame.addEventListener('load', async () => {
     check(JSON.stringify(treeRows.map(row => row.querySelector('.label').textContent)) === JSON.stringify(['Work', 'Projects', 'Sent']),
       '文件夹树的子级可以折叠');
     treeRows.find(row => navigate(row) === 'Work/Projects').querySelector('.tree-toggle').click();
-    folderDoc.querySelector('.my-folders').click();
     sub = folderDoc.getElementById('subfolders');
-    check(sub.classList.contains('open') && sub.querySelectorAll('.tree-row').length === 5, '点击“我的文件夹”展开多级目录树');
+    check(app.getComputedStyle(sub).display === 'flex' && sub.querySelectorAll('.tree-row').length === 5
+      && !folderDoc.querySelector('#folders .my-folders'),
+      '重新展开子级后所有自定义文件夹始终可见，无需点击分组展开');
     // 布局与标题：content-header 已移除，搜索栏位于 list-title 下方，刷新按钮悬浮提示显示上次成功时间
     const searchBox = folderDoc.querySelector('.search-box');
     const listTitle = folderDoc.getElementById('count');

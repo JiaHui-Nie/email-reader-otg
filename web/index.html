@@ -53,8 +53,7 @@
 
     .folders { flex: 1; overflow-y: auto; padding: 2px 0 8px; }
     .folders-group { display: flex; flex-direction: column; gap: 2px; }
-    .subfolders { display: none; margin: 1px 0 4px; flex-direction: column; gap: 1px; }
-    .subfolders.open { display: flex; }
+    .subfolders { display: flex; flex-direction: column; gap: 1px; margin: 1px 0 4px; }
     .tree-row { display: flex; align-items: center; }
     .tree-row .nav-row { flex: 1; min-width: 0; font-size: 13px; padding: 7px 8px; color: #bfd0e6; gap: 6px; }
     .tree-row .nav-row .nav-icon { width: 20px; flex: 0 0 20px; }
@@ -69,7 +68,6 @@
     .tree-toggle.leaf { visibility: hidden; pointer-events: none; }
     .sidebar.collapsed .subfolders { display: none !important; }
     .caret { width: 15px; height: 15px; flex: 0 0 15px; transition: transform .16s ease; color: #9db2cf; }
-    .my-folders.open .caret { transform: rotate(90deg); }
     .sidebar-bottom { flex: 0 0 auto; border-top: 1px solid rgba(255,255,255,.12); padding-top: 8px; display: flex; flex-direction: column; gap: 2px; }
 
     /* 右侧内容区 */
@@ -269,7 +267,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
-let lastMessage = null, activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
+let lastMessage = null, activeFolder = 'INBOX', folderList = [];
 let folderDelimiter = '/', closedFolders = new Set(), folderAccount = null;
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
@@ -551,7 +549,6 @@ function navRow(iconName, label, title, options = {}) {
   slot.innerHTML = icon[iconName];
   button.append(slot, node('span', 'label', label));
   if (options.badge) button.append(node('span', 'badge', options.badge));
-  if (options.caret) button.insertAdjacentHTML('beforeend', icon.caret);
   if (options.id) button.id = options.id;
   return button;
 }
@@ -793,14 +790,9 @@ function buildSidebar() {
     row.addEventListener('click', () => chooseFolder(row, label));
     group.append(row);
   }
-  const my = navRow('folder', t('myFolders'), t('myFolders'), {caret: true});
-  my.classList.add('my-folders');
-  my.classList.toggle('open', subfoldersOpen);
-  my.addEventListener('click', () => { subfoldersOpen = !subfoldersOpen; buildSidebar(); });
-  group.append(my);
-  const subs = node('div', 'subfolders' + (subfoldersOpen ? ' open' : '')); subs.id = 'subfolders';
+  const subs = node('div', 'subfolders'); subs.id = 'subfolders';
   if (hasServerFolders) renderFolderTree(buildFolderTree(custom), subs, 0);
-  group.append(subs);
+  if (subs.children.length) group.append(subs);
   folders.append(group);
 
   const bottom = $('sidebarBottom');
@@ -821,11 +813,6 @@ function chooseFolder(row, label) {
   selected = '';
   document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
   $('count').textContent = label;
-  const info = folderList.find(item => item.name.toLowerCase() === activeFolder.toLowerCase());
-  if (info && !specialFor(info)) subfoldersOpen = true;
-  const my = document.querySelector('.my-folders');
-  if (my) my.classList.toggle('open', subfoldersOpen);
-  const subs = $('subfolders'); if (subs) subs.classList.toggle('open', subfoldersOpen);
   clearSearch(true);
   updateAccount();
   renderList([]);
@@ -842,7 +829,6 @@ async function loadFolders() {
   folderList = data && Array.isArray(data.folders) ? data.folders : [];
   const info = folderList.find(item => item.name.toLowerCase() === activeFolder.toLowerCase());
   if (info && !specialFor(info) && folderDelimiter) {
-    subfoldersOpen = true;
     const parts = info.name.split(folderDelimiter);
     for (let i = 1; i < parts.length; i++) closedFolders.delete(parts.slice(0, i).join(folderDelimiter));
   }
