@@ -130,7 +130,7 @@ appFrame.addEventListener('load', async () => {
     check(policy.content.includes("default-src 'none'") && policy.content.includes("form-action 'none'"), '预览内容安全策略仍然限制脚本、表单和资源');
     app.showMessage({subject: 'test', from: '', to: '', date: '', text: '', html: source, images, attachments: []});
     const production = app.document.querySelector('#reader iframe');
-    check(production.getAttribute('sandbox') === 'allow-popups allow-popups-to-escape-sandbox' && production.referrerPolicy === 'no-referrer', '实际阅读界面保留受限 iframe 沙箱、仅允许弹窗打开链接，并限制 Referrer');
+    check(production.getAttribute('sandbox') === 'allow-same-origin allow-popups allow-popups-to-escape-sandbox' && production.referrerPolicy === 'no-referrer', '实际阅读界面保留受限 iframe 沙箱：允许同源读取以支持正文内查找、仅允许弹窗打开链接、不启用脚本，并限制 Referrer');
     check(!app.mailScriptExecuted && !window.mailScriptExecuted, '清理过程中未执行邮件脚本');
     app.showMessage({subject: 'test', from: '', to: '', date: '', text: '详情见 https://example.test/guide。', html: '', images: [], attachments: []});
     const plainLink = app.document.querySelector('#reader pre a');
@@ -151,13 +151,37 @@ appFrame.addEventListener('load', async () => {
     app.showMessage({subject: 'HTML 优先', from: '', to: '', date: '',
       text: ['重复的纯文本', '', '<!--[if !mso]><!-->', '', '重复的纯文本'].join('\r\n'),
       html: '<!doctype html><html><body><!--[if mso]><v:roundrect>outlook only</v:roundrect><![endif]-->'
-        + '<div style="display:none">隐藏摘要</div><p>可见 HTML 正文</p></body></html>',
+        + '<div style="display:none">隐藏摘要</div><p>可见 HTML 正文与可见内容</p></body></html>',
       images: [], attachments: []});
     const htmlReader = app.document.getElementById('reader');
-    const htmlFrame = htmlReader.querySelector('iframe');
+    let htmlFrame = htmlReader.querySelector('iframe');
     check(htmlFrame && !htmlReader.querySelector('pre')
       && htmlFrame.srcdoc.includes('可见 HTML 正文') && !htmlFrame.srcdoc.includes('v:roundrect'),
       '同时有纯文本与 HTML 正文时直接显示清理后的 HTML，不显示可能重复的纯文本');
+    check(htmlFrame.getAttribute('sandbox') === 'allow-same-origin allow-popups allow-popups-to-escape-sandbox'
+      && !/allow-scripts/.test(htmlFrame.getAttribute('sandbox')),
+      'HTML 正文 iframe 允许同源访问以便高亮查找，但仍禁止脚本执行');
+    const htmlFindReady = await waitFor(() => {
+      const current = htmlReader.querySelector('iframe');
+      return current && current.contentDocument && current.contentDocument.body
+        && current.contentDocument.getElementById('mail-find-style');
+    });
+    check(htmlFindReady, 'HTML 正文 iframe 加载后已注入查找高亮样式');
+    htmlFrame = htmlReader.querySelector('iframe');
+    const htmlFindInput = htmlReader.querySelector('.tools input[type="search"]');
+    htmlFindInput.value = '可见';
+    app.applyFind('可见');
+    const htmlMarks = htmlFrame.contentDocument.querySelectorAll('mark.mail-find');
+    check(htmlMarks.length === 2 && htmlMarks[0].textContent === '可见' && htmlMarks[1].textContent === '可见'
+      && htmlMarks[0].classList.contains('current') && !htmlMarks[1].classList.contains('current')
+      && htmlFrame.contentWindow.getComputedStyle(htmlMarks[0]).backgroundColor === 'rgb(255, 159, 67)'
+      && htmlFrame.contentWindow.getComputedStyle(htmlMarks[1]).backgroundColor === 'rgb(255, 226, 122)'
+      && htmlReader.querySelector('.find-status').textContent === app.t('findCount', {index: 1, total: 2}),
+      'HTML 正文内查找可在 iframe 中高亮全部匹配并更新计数');
+    app.stepFind(1);
+    check(htmlMarks[1].classList.contains('current') && !htmlMarks[0].classList.contains('current')
+      && htmlReader.querySelector('.find-status').textContent === app.t('findCount', {index: 2, total: 2}),
+      'HTML 正文内查找可在 iframe 中跳转到下一处匹配');
     const htmlTools = htmlReader.querySelector('.tools');
     check(!Array.from(htmlTools.querySelectorAll('button')).some(b => ['纯文本', 'HTML 正文', 'Plain text', 'HTML body'].includes(b.textContent))
       && Array.from(htmlTools.children).every(el => el.tagName !== 'BUTTON' || el.classList.contains('remote-load')
