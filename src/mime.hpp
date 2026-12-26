@@ -126,6 +126,12 @@ inline std::string toUtf8(const std::string& bytes, std::string charset) {
     }
     auto flags = codepage == CP_UTF8 ? MB_ERR_INVALID_CHARS : 0;
     auto count = MultiByteToWideChar(codepage, flags, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    if (!count && codepage == CP_UTF8) {
+        // A single invalid UTF-8 byte must not send an otherwise valid UTF-8
+        // message through the local ANSI page, which garbles all non-ASCII text.
+        // Without MB_ERR_INVALID_CHARS, MultiByteToWideChar replaces bad bytes with U+FFFD.
+        count = MultiByteToWideChar(CP_UTF8, 0, bytes.data(), static_cast<int>(bytes.size()), nullptr, 0);
+    }
     if (!count) {
         // Missing/incorrect MIME charsets occur in older messages; preserve them using the local ANSI page.
         codepage = CP_ACP;
