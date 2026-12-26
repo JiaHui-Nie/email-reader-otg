@@ -322,8 +322,9 @@ appFrame.addEventListener('load', async () => {
       '设置弹窗初始隐藏并带错误提示区域，已移除样式预览说明节点');
     const packs = await Promise.all(['zh-CN', 'en'].map(async code => (await fetch('/api/i18n/' + code)).json()));
     check(packs.every(pack => !('settingsPreviewNote' in pack) && !('noticeSavePreview' in pack)
-      && 'noticeSaved' in pack && 'noticeApplying' in pack && 'noticeRebindFailed' in pack),
-      '中英文语言包移除预览/重启说明并包含保存生效、重新绑定提示');
+      && !('noticeSaved' in pack) && 'noticeApplying' in pack && 'noticeRebindFailed' in pack
+      && !/已保存|saved/i.test(pack.noticeApplying) && !/已保存|saved/i.test(pack.noticeRebindFailed)),
+      '中英文语言包移除预览/重启说明与已保存提示，重新绑定提示不含“已保存”字样');
     folderDoc.getElementById('settings').click();
     check(await waitFor(() => !modal.hidden && cfg('cfgHttpPort') && cfg('cfgHttpPort').value === httpPort),
       '打开设置后从 /api/settings 回填网页端口');
@@ -353,7 +354,7 @@ appFrame.addEventListener('load', async () => {
     cfg('cfgAccessPassword').value = 'secret-pass';
     cfg('settingsSave').click();
     check(await waitFor(() => modal.hidden), '保存成功后关闭设置弹窗');
-    check(await waitFor(() => cfg('notice').textContent === app.t('noticeSaved') && !cfg('notice').hidden), '保存后提示设置已保存并立即生效');
+    check(await waitFor(() => cfg('notice').hidden && cfg('notice').textContent === ''), '保存成功后网页不显示“已保存/已立即生效”提示');
     posted = await (await fetch('/test-settings')).json();
     const saved = posted.posted[1];
     check(posted.posted.length === 2 && saved.http.port === httpPort && saved.http.allow_remote === 'false'
@@ -370,11 +371,11 @@ appFrame.addEventListener('load', async () => {
     check(cfg('settingsError').hidden && cfg('cfgAccessPassword').value === ''
       && cfg('cfgAccessPassword').placeholder === app.t('passwordPlaceholder') && cfg('cfgPassword').value === '',
       '访问密码不回显浏览器，改为“留空保持不变”占位提示且旧错误已清除');
-    // 修改监听设置：先提示正在应用网络设置，探测 /api/ping 就绪后再提示保存生效
+    // 修改监听设置：先提示正在应用网络设置，探测 /api/ping 就绪后清除提示
     cfg('cfgRemote').value = 'true';
     cfg('settingsSave').click();
     check(await waitFor(() => cfg('notice').textContent === app.t('noticeApplying'), 3000), '更改监听设置后先提示正在应用新的网络设置');
-    check(await waitFor(() => cfg('notice').textContent === app.t('noticeSaved'), 8000), '新监听就绪后提示设置已保存并立即生效');
+    check(await waitFor(() => cfg('notice').hidden && cfg('notice').textContent === '', 8000), '新监听就绪后清除提示，不再显示已保存字样');
     posted = await (await fetch('/test-settings')).json();
     check(posted.pings > 0 && posted.posted.length === 3 && posted.posted[2].http.allow_remote === 'true'
       && posted.posted[2].http.access_password === undefined && posted.posted[2].accounts.length === 1,
