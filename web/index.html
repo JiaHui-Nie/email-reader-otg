@@ -132,6 +132,7 @@
     .mail-menu { position: fixed; z-index: 15; min-width: 190px; padding: 4px; background: #fff; border: 1px solid #dfe6ef; border-radius: 8px; box-shadow: 0 8px 24px rgba(24, 39, 75, .16); }
     .mail-menu button { display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent; color: #243247; font-size: 13px; white-space: nowrap; cursor: pointer; }
     .mail-menu button:hover, .mail-menu button:focus-visible { background: #eef4fb; outline: none; }
+    .mail-menu button:disabled { opacity: .55; cursor: default; background: transparent; }
     [hidden] { display: none !important; }
     .mobile-bar, .nav-backdrop { display: none; }
     @media(max-width: 800px) {
@@ -216,7 +217,7 @@
     <button class="btn-primary" id="loginSubmit" type="button" data-i18n="loginButton">进入</button>
   </div>
 </div>
-<div class="mail-menu" id="mailMenu" role="menu" hidden><button id="mailDownload" type="button" role="menuitem"></button></div>
+<div class="mail-menu" id="mailMenu" role="menu" hidden><button id="mailToggleSeen" type="button" role="menuitem"></button><button id="mailDownload" type="button" role="menuitem"></button></div>
 <div class="app" id="app">
   <div class="nav-backdrop" id="navBackdrop" aria-hidden="true"></div>
   <nav class="sidebar" id="sidebar" aria-label="侧栏导航">
@@ -284,6 +285,7 @@ let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
 let sessionRemoteImages = false;
 let readerUid = '', readerSection = '', readerMailbox = '', mailMenuTarget = null;
+let seenUpdates = new Set();
 let needsLogin = false, appStarted = false;
 
 /* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
@@ -1176,8 +1178,11 @@ async function saveSettings() {
   }
 }
 
+function listSignatureFor(messages) {
+  return currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
+}
 function renderList(messages) {
-  const signature = currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
+  const signature = listSignatureFor(messages);
   if (signature === listSignature) return;
   listSignature = signature;
   closeMailMenu();
@@ -1838,16 +1843,64 @@ function downloadRawMail(uid, section, mailbox) {
   link.remove();
   return true;
 }
+function seenTargetKey(target) {
+  return (target.section || '') + '|' + (target.mailbox || '') + '|' + target.uid;
+}
+function seenTargetQuery(target) {
+  const params = [];
+  if (target.section) params.push('section=' + encodeURIComponent(target.section));
+  if (target.mailbox) params.push('mailbox=' + encodeURIComponent(target.mailbox));
+  return params.length ? '?' + params.join('&') : '';
+}
+function applySeenState(uid, seen) {
+  if (!state || !Array.isArray(state.messages)) return;
+  let changed = false;
+  for (const message of state.messages) {
+    if (String(message.uid) !== String(uid) || !!message.seen === seen) continue;
+    message.seen = seen;
+    changed = true;
+  }
+  if (!changed) return;
+  for (const button of $('list').querySelectorAll('.mail')) {
+    if (button.dataset.uid === String(uid)) button.classList.toggle('unread', !seen);
+  }
+  // Keep the render signature in sync so the next poll does not rebuild the list and reset scroll.
+  listSignature = listSignatureFor(state.messages);
+}
+async function setMessageSeen(target) {
+  if (!target) return;
+  const key = seenTargetKey(target);
+  if (seenUpdates.has(key)) return;
+  seenUpdates.add(key);
+  const seen = !target.seen;
+  closeMailMenu();
+  try {
+    const result = await api('/api/message/' + encodeURIComponent(target.uid) + '/seen' + seenTargetQuery(target), {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({seen})
+    });
+    applySeenState(target.uid, typeof result.seen === 'boolean' ? result.seen : seen);
+  } catch (error) {
+    notice(t('noticeSeenError', {error: error.message}));
+  } finally {
+    seenUpdates.delete(key);
+  }
+}
 function closeMailMenu() {
   const menu = $('mailMenu');
   if (menu && !menu.hidden) menu.hidden = true;
   mailMenuTarget = null;
 }
 function openMailMenu(event, message, button) {
-  const menu = $('mailMenu'), item = $('mailDownload');
-  if (!menu || !item || !message || message.uid == null) return;
+  const menu = $('mailMenu'), toggle = $('mailToggleSeen'), item = $('mailDownload');
+  if (!menu || !toggle || !item || !message || message.uid == null) return;
   const acc = activeAccount();
-  mailMenuTarget = {uid: String(message.uid), section: acc && acc.section ? acc.section : '', mailbox: activeFolder || ''};
+  // Poll responses replace state.messages without rebuilding the list when nothing changed,
+  // so read the latest object instead of the message captured when the row was rendered.
+  const latest = state && Array.isArray(state.messages)
+    ? state.messages.find(item => String(item.uid) === String(message.uid)) : null;
+  mailMenuTarget = {uid: String(message.uid), seen: !!(latest || message).seen, section: acc && acc.section ? acc.section : '', mailbox: activeFolder || ''};
+  toggle.textContent = t(mailMenuTarget.seen ? 'markUnread' : 'markRead');
+  toggle.disabled = seenUpdates.has(seenTargetKey(mailMenuTarget));
   item.textContent = t('downloadEml');
   closeAccountMenu();
   const box = button ? button.getBoundingClientRect() : {left: 0, bottom: 0};
@@ -1890,6 +1943,11 @@ async function refreshInbox() {
 $('settingsClose').addEventListener('click', closeSettings);
 $('settingsCancel').addEventListener('click', closeSettings);
 $('settingsSave').addEventListener('click', saveSettings);
+$('mailToggleSeen').addEventListener('click', () => {
+  const target = mailMenuTarget;
+  if (!target) return;
+  setMessageSeen(target);
+});
 $('mailDownload').addEventListener('click', () => {
   const target = mailMenuTarget;
   closeMailMenu();

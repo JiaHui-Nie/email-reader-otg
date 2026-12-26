@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+import urllib.parse
 
 ROOT = Path(__file__).resolve().parents[1]
 PIXEL_GIF = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7')
@@ -45,6 +46,25 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
     def do_POST(self):
         path = self.path.split('?', 1)[0]
+        seen_match = re.fullmatch(r'/api/message/([0-9]{1,10})/seen', path)
+        if seen_match:
+            length = int(self.headers.get('Content-Length') or 0)
+            try:
+                payload = json.loads(self.rfile.read(length).decode('utf-8'))
+            except (ValueError, UnicodeDecodeError):
+                self.send_json(400, {'error': 'Invalid read state'})
+                return
+            uid = seen_match[1]
+            self.server.seen_requests.append({'path': self.path, 'body': payload})
+            if self.server.seen_fail:
+                self.send_json(502, {'error': 'IMAP command rejected: STORE denied'})
+                return
+            if not isinstance(payload, dict) or not isinstance(payload.get('seen'), bool):
+                self.send_json(400, {'error': 'Invalid read state'})
+                return
+            self.server.seen_state[uid] = payload['seen']
+            self.send_json(200, {'ok': True, 'uid': uid, 'seen': payload['seen']})
+            return
         if path != '/api/settings':
             self.send_error(404)
             return
@@ -136,6 +156,13 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if path == '/test-downloads':
             self.send_json(200, {'raw': self.server.raw_requests})
             return
+        if path == '/test-seen':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if 'fail' in query:
+                self.server.seen_fail = query['fail'][0] == '1'
+            self.send_json(200, {'requests': self.server.seen_requests,
+                                 'state': self.server.seen_state, 'fail': self.server.seen_fail})
+            return
         if path.startswith('/api/raw/'):
             self.server.raw_requests.append(self.path)
             uid = path.rsplit('/', 1)[-1]
@@ -160,14 +187,15 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             elif path == '/test-requests':
                 data = self.server.forbidden
             else:
+                seen = self.server.seen_state
                 data = {'configured': True, 'total': 3, 'max_messages': 20,
                         'messages': [
                             {'uid': '101', 'subject': '可下载的测试邮件', 'from': 'Sender <sender@example.test>',
                              'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
-                             'seen': True, 'size': 1234},
+                             'seen': seen.get('101', True), 'size': 1234},
                             {'uid': '102', 'subject': '第二封邮件', 'from': 'Other <other@example.test>',
                              'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 11:00:00 +0800',
-                             'seen': True, 'size': 567}
+                             'seen': seen.get('102', False), 'size': 567}
                         ],
                         'account': 'demo@example.test', 'mailbox': 'INBOX', 'last_success': '2026-12-26 10:00:00'}
             body = json.dumps(data).encode('utf-8')
@@ -243,6 +271,9 @@ def main():
         server.posted_settings = []
         server.pings = 0
         server.raw_requests = []
+        server.seen_requests = []
+        server.seen_state = {'101': True, '102': False}
+        server.seen_fail = False
         server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
         server.folders = {

@@ -219,6 +219,7 @@ class MailState:
         self.seen = set()
         self.fetch_chunk_size = 0
         self.fail_fetch_completion = False
+        self.fail_store = False
         self.reported_sizes = {}
         self.search_delay = 0.0
         self.logins = 0
@@ -308,6 +309,22 @@ class MockImap(socketserver.StreamRequestHandler):
                         ids = sorted(uid for uid, message in active.items()
                                      if query.lower() in searchable_text(message))
                     self.send('* SEARCH' + ''.join(' ' + str(uid) for uid in ids) + '\r\n' + tag + ' OK SEARCH completed\r\n')
+                elif upper.startswith('UID STORE '):
+                    match = re.fullmatch(r'UID STORE ([0-9]+) ([+-])FLAGS(?:\.SILENT)? \(([^)]*)\)', command, re.I)
+                    if not match:
+                        self.send(tag + ' BAD Unsupported STORE syntax\r\n')
+                    else:
+                        uid, mode, flag_text = int(match[1]), match[2], match[3]
+                        flags = {flag.lower() for flag in flag_text.split()}
+                        with state.lock:
+                            active = state.folder_messages.get(self.mailbox, state.messages if self.mailbox == 'INBOX' else {})
+                            fail_store = state.fail_store
+                            if not fail_store and uid in active and '\\seen' in flags:
+                                if mode == '+':
+                                    state.seen.add(uid)
+                                else:
+                                    state.seen.discard(uid)
+                        self.send(tag + (' NO STORE rejected\r\n' if fail_store else ' OK STORE completed\r\n'))
                 elif upper.startswith('UID FETCH '):
                     fields = command.split(' ', 3)
                     wanted = {int(uid) for uid in fields[2].split(',')}
@@ -642,6 +659,77 @@ def run(executable):
                 assert request(http_port, '/api/raw/101?mailbox=Missing')[0] == 502
                 print('PASS: original message download returns raw .eml with subject filename and BODY.PEEK leaves it unread')
 
+                with state.lock:
+                    state.messages[102] = (b'From: unread@example.test\r\nTo: reader@example.test\r\n'
+                                           b'Subject: read state probe\r\n\r\nbody\r\n')
+                try:
+                    until(lambda: any(m['uid'] == '102' for m in request(http_port)[1]['messages']),
+                          'read-state probe fixture loaded')
+                    initial = request(http_port)[1]
+                    probe = next(m for m in initial['messages'] if m['uid'] == '102')
+                    assert probe['seen'] is False, probe
+                    assert not state.seen
+
+                    def post_seen(uid, payload):
+                        return request(http_port, '/api/message/%s/seen' % uid, 'POST',
+                                       {'Content-Type': 'application/json'}, json.dumps(payload))
+
+                    code, marked = post_seen(102, {'seen': True})
+                    assert code == 200 and marked == {'ok': True, 'uid': '102', 'seen': True}, (code, marked)
+                    assert 102 in state.seen and 'UID STORE 102 +FLAGS.SILENT (\\Seen)' in state.commands
+                    code, listed = request(http_port)
+                    assert code == 200 and next(m for m in listed['messages'] if m['uid'] == '102')['seen'] is True, listed
+                    code, body = request(http_port, '/api/message/102')
+                    assert code == 200 and 'body' in body['text'] and 102 in state.seen, body
+                    assert request(http_port, '/api/raw/102')[0] == 200 and 102 in state.seen
+                    print('PASS: mark message read via UID STORE +FLAGS updates server state and cache; reads keep the flag')
+
+                    with OPENER.open('http://127.0.0.1:%d/api/attachment/101/2' % http_port, timeout=12) as response:
+                        assert response.read() == b'not downloaded by the browser'
+                    assert 101 not in state.seen
+                    print('PASS: attachment download still uses BODY.PEEK and does not mark messages read')
+
+                    code, found = request(http_port, '/api/messages?q=read')
+                    assert code == 200 and any(m['uid'] == '102' and m['seen'] is True for m in found['messages']), found
+                    code, unread = post_seen(102, {'seen': False})
+                    assert code == 200 and unread == {'ok': True, 'uid': '102', 'seen': False}, (code, unread)
+                    assert 102 not in state.seen and 'UID STORE 102 -FLAGS.SILENT (\\Seen)' in state.commands
+                    code, found = request(http_port, '/api/messages?q=read')
+                    assert code == 200 and any(m['uid'] == '102' and m['seen'] is False for m in found['messages']), found
+                    code, listed = request(http_port)
+                    assert code == 200 and next(m for m in listed['messages'] if m['uid'] == '102')['seen'] is False, listed
+                    print('PASS: mark message unread via UID STORE -FLAGS updates list and cached search result immediately')
+
+                    for bad_uid in ('0', '4294967296'):
+                        code, error = post_seen(bad_uid, {'seen': True})
+                        assert code == 400 and 'Invalid message UID' in error['error'], (code, error)
+                    for payload in ({}, {'seen': 'true'}, {'seen': 1}, {'seen': None}):
+                        code, error = post_seen(102, payload)
+                        assert code == 400 and 'Invalid' in error['error'], (code, payload, error)
+                    code, error = request(http_port, '/api/message/102/seen', 'POST', {'Content-Type': 'application/json'}, 'not-json')
+                    assert code == 400, (code, error)
+                    code, error = request(http_port, '/api/message/102/seen?section=imap.Missing', 'POST',
+                                          {'Content-Type': 'application/json'}, json.dumps({'seen': True}))
+                    assert code == 404 and 'Unknown account' in error['error'], (code, error)
+                    assert 102 not in state.seen
+                    print('PASS: read-state endpoint rejects invalid UID, payload and unknown account')
+
+                    with state.lock:
+                        state.fail_store = True
+                    try:
+                        code, error = post_seen(102, {'seen': True})
+                        assert code == 502 and 'IMAP command rejected' in error['error'] and 'STORE rejected' in error['error'], (code, error)
+                        assert 102 not in state.seen
+                    finally:
+                        with state.lock:
+                            state.fail_store = False
+                    print('PASS: rejected UID STORE surfaces server reason without changing cached state')
+                finally:
+                    with state.lock:
+                        state.messages.pop(102, None)
+                    until(lambda: not any(m['uid'] == '102' for m in request(http_port)[1]['messages']),
+                          'read-state probe fixture removed')
+
                 malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
                              b'Subject: malformed UTF-8 body\r\n'
                              b'Content-Type: text/plain; charset=utf-8\r\n'
@@ -794,6 +882,8 @@ def run(executable):
                 assert data['configured'] is False
                 assert request(http_port, '/')[0] == 200
                 assert request(http_port, '/api/refresh', 'POST')[0] == 503
+                assert request(http_port, '/api/message/101/seen', 'POST',
+                               {'Content-Type': 'application/json'}, json.dumps({'seen': True}))[0] == 503
                 status, manifest = request(http_port, '/api/i18n/manifest')
                 assert status == 200 and isinstance(manifest, list) and manifest, (status, manifest)
                 codes = [entry['code'] for entry in manifest]
@@ -988,6 +1078,15 @@ def run(executable):
                 assert [m['uid'] for m in work['messages']] == ['901'], work
                 code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
                 assert code == 200 and body['subject'] == 'project plan' and body['sender'] == 'assistant@example.test', body
+                code, marked = request(multi_port, '/api/message/901/seen?section=imap.Work&mailbox=Work%2FProjects',
+                                       'POST', {'Content-Type': 'application/json'}, json.dumps({'seen': True}))
+                assert code == 200 and marked == {'ok': True, 'uid': '901', 'seen': True}, (code, marked)
+                assert 901 in state.seen
+                code, marked = request(multi_port, '/api/message/901/seen?section=imap.Work&mailbox=Work%2FProjects',
+                                       'POST', {'Content-Type': 'application/json'}, json.dumps({'seen': False}))
+                assert code == 200 and marked == {'ok': True, 'uid': '901', 'seen': False} and 901 not in state.seen, (code, marked)
+                assert request(multi_port, '/api/message/101/seen?section=imap.Missing', 'POST',
+                               {'Content-Type': 'application/json'}, json.dumps({'seen': True}))[0] == 404
                 code, nested = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects%2F2026')
                 assert code == 200 and nested['mailbox'] == 'Work/Projects/2026', nested
                 assert [m['uid'] for m in nested['messages']] == ['902'], nested
@@ -1115,6 +1214,8 @@ def run(executable):
                 assert request(remote_port, '/api/messages')[0] == 401
                 assert request(remote_port, '/api/attachment/101/2')[0] == 401
                 assert request(remote_port, '/api/refresh', 'POST')[0] == 401
+                assert request(remote_port, '/api/message/101/seen', 'POST',
+                               {'Content-Type': 'application/json'}, json.dumps({'seen': True}))[0] == 401
                 assert request(remote_port, '/api/i18n/zh-CN')[0] == 200
                 login_json = json.dumps({'password': 'remote-secret'}).encode()
                 code, body, headers = remote_request('/api/login', 'POST', json.dumps({'password': 'wrong'}).encode(), {'Content-Type': 'application/json', 'Origin': remote_origin})
@@ -1132,6 +1233,12 @@ def run(executable):
                 assert session == {'auth_required': True, 'authenticated': True}, session
                 code, attachment, _ = remote_request('/api/attachment/101/2', headers=auth)
                 assert code == 200 and attachment == b'not downloaded by the browser', (code, attachment)
+                for flag in (True, False):
+                    code, marked, _ = remote_request('/api/message/101/seen', 'POST',
+                                                     json.dumps({'seen': flag}).encode(),
+                                                     {'Content-Type': 'application/json', 'Origin': remote_origin, 'Cookie': cookie})
+                    assert code == 200 and json.loads(marked) == {'ok': True, 'uid': '101', 'seen': flag}, (code, marked)
+                assert 101 not in state.seen
                 connection = http.client.HTTPConnection('127.0.0.1', remote_port)
                 connection.request('GET', '/api/messages', headers={'Host': 'evil.invalid', 'Cookie': cookie})
                 assert connection.getresponse().status == 403

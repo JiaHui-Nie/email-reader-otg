@@ -195,6 +195,26 @@ struct AccountState {
         }
         return {std::move(found), std::move(failure)};
     }
+    bool setSeen(const std::string& mailbox, std::uint64_t uid, bool seen) {
+        auto cfg = scopedConfig(mailbox);
+        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto cache = cacheFor(mailbox);
+        // Serialize with refreshes so an in-flight refresh cannot write back the old flag.
+        std::lock_guard<std::mutex> serialize(cache->refreshMutex);
+        markMessageSeen(cfg, uid, seen);
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        bool updated = false;
+        auto apply = [&](Inbox& box) {
+            for (auto& item : box.items) {
+                if (item.uid != uid) continue;
+                item.seen = seen;
+                updated = true;
+            }
+        };
+        apply(cache->inbox);
+        if (cache->searchValid) apply(cache->searchInbox);
+        return updated;
+    }
     Json folders(bool force) {
         std::uint64_t generation;
         {
@@ -501,6 +521,17 @@ public:
             ? found->mediaType : "application/octet-stream";
         result.data = decodeTransferEncoding(fetchAttachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
         return result;
+    }
+    Json setSeen(const std::string& section, const std::string& mailbox, std::uint64_t uid, bool seen) {
+        auto state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        auto cfg = state->configSnapshot();
+        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto target = mailbox.empty() ? cfg.mailbox : mailbox;
+        log("INFO", "Marking message UID " + std::to_string(uid) + " as " + (seen ? "read" : "unread") +
+            " in " + cfg.section + " / " + target);
+        state->setSeen(target, uid, seen);
+        return {{"ok", true}, {"uid", std::to_string(uid)}, {"seen", seen}};
     }
     struct RawMessage {
         std::string filename, data;
@@ -936,6 +967,25 @@ int run(const std::vector<fs::path>& arguments) {
                 respond(response, {{"error", error}}, 502);
             }
         });
+        server.Post(R"(/api/message/([0-9]{1,10})/seen)", post([&](const httplib::Request& request, httplib::Response& response) {
+            auto uid = std::stoull(request.matches[1].str());
+            if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
+            auto body = Json::parse(request.body, nullptr, false);
+            if (!body.is_object() || !body.contains("seen") || !body["seen"].is_boolean()) {
+                respond(response, {{"error", "Invalid read state"}}, 400);
+                return;
+            }
+            auto section = defaultSection(request);
+            if (!service.has(section)) { respond(response, {{"error", "Unknown account section"}}, 404); return; }
+            try {
+                respond(response, service.setSeen(section, request.get_param_value("mailbox"), uid, body["seen"].get<bool>()));
+            } catch (const std::exception& e) {
+                auto error = service.redact(e.what());
+                if (error == "Configure the IMAP account first") { respond(response, {{"error", error}}, 503); return; }
+                log("ERROR", error);
+                respond(response, {{"error", error}}, 502);
+            }
+        }));
         server.Post("/api/refresh", post([&](const httplib::Request& request, httplib::Response& response) {
             auto section = request.get_param_value("section");
             try {
