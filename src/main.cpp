@@ -21,7 +21,7 @@ inline Json accountJson(const Config& c) {
             {"password_set", !c.password.empty()},
             {"mailbox", c.mailbox}, {"server", c.server}, {"port", c.imapPort},
             {"security", c.security}, {"proxy", c.proxy},
-            {"refresh_interval", c.refreshSeconds}, {"max_messages", c.maxMessages},
+            {"refresh_interval", c.refreshSeconds},
             {"max_message_mb", c.maxMessageMb}, {"max_attachment_mb", c.maxAttachmentMb}, {"timeout", c.timeoutSeconds},
             {"load_remote_images", c.loadRemoteImages}, {"idle", c.idle},
             {"high_fidelity", c.highFidelity}, {"ready", c.ready()}};
@@ -51,10 +51,18 @@ inline std::string downloadDisposition(const std::string& filename, const std::s
     return "attachment; filename=\"" + (plain ? filename : fallback) + "\"; filename*=UTF-8''" + urlEncode(filename);
 }
 
+// Number of messages loaded per page. The latest page is returned first and
+// older pages are requested with the before_uid cursor.
+inline constexpr std::size_t kPageSize = 50;
+inline constexpr std::size_t kMaxPageLimit = 500;
+
 struct MailboxCache {
     std::mutex mutex;
     std::mutex refreshMutex, searchMutex;
-    Inbox inbox, searchInbox;
+    // Complete descending UID lists for the folder and the active search.
+    std::vector<std::uint64_t> ids, searchIds;
+    // Headers are fetched page by page and shared by the folder and search views.
+    std::map<std::uint64_t, MailItem> headers;
     bool refreshing = false, searchValid = false;
     std::atomic<bool> stale{false};
     std::chrono::steady_clock::time_point lastRefresh{}, searchStamp{};
@@ -64,7 +72,7 @@ struct MailboxCache {
 inline bool sameAccountConfig(const Config& a, const Config& b) {
     return a.section == b.section && a.name == b.name && a.server == b.server && a.username == b.username &&
            a.password == b.password && a.proxy == b.proxy && a.security == b.security && a.mailbox == b.mailbox &&
-           a.imapPort == b.imapPort && a.refreshSeconds == b.refreshSeconds && a.maxMessages == b.maxMessages &&
+           a.imapPort == b.imapPort && a.refreshSeconds == b.refreshSeconds &&
            a.maxMessageMb == b.maxMessageMb && a.timeoutSeconds == b.timeoutSeconds &&
            a.maxAttachmentMb == b.maxAttachmentMb && a.loadRemoteImages == b.loadRemoteImages &&
            a.idle == b.idle && a.highFidelity == b.highFidelity;
@@ -125,13 +133,24 @@ struct AccountState {
             cache->refreshing = true;
         }
         auto began = std::chrono::steady_clock::now();
-        Inbox fresh;
+        std::vector<std::uint64_t> ids;
+        std::vector<MailItem> firstPage;
         std::string failure;
         try {
             log("INFO", "Refreshing " + cfg.section + " / " + mailbox + " at " + cfg.server + ':' + std::to_string(cfg.imapPort));
-            fresh = fetchInbox(cfg);
+            // Only the UID list is refreshed here; headers of the newest page are
+            // fetched now and older pages are fetched on demand when the user loads more.
+            ids = fetchInboxIds(cfg);
+            std::vector<std::uint64_t> page(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(std::min(ids.size(), kPageSize)));
+            std::vector<std::uint64_t> missing;
+            {
+                std::lock_guard<std::mutex> lock(cache->mutex);
+                for (auto uid : page) if (!cache->headers.count(uid)) missing.push_back(uid);
+            }
+            if (!missing.empty()) firstPage = fetchHeadersForIds(cfg, missing);
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-            log("INFO", cfg.section + " / " + mailbox + " refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
+            log("INFO", cfg.section + " / " + mailbox + " refreshed: " + std::to_string(ids.size()) + " messages, " +
+                std::to_string(missing.size()) + " headers fetched (" + std::to_string(elapsed) + " ms)");
         } catch (const std::exception& e) {
             failure = redact(e.what());
             log("ERROR", cfg.section + " / " + mailbox + ": " + failure);
@@ -140,11 +159,49 @@ struct AccountState {
             std::lock_guard<std::mutex> lock(cache->mutex);
             cache->refreshing = false;
             cache->error = std::move(failure);
-            if (cache->error.empty()) { cache->inbox = std::move(fresh); cache->lastSuccess = timestamp(); }
+            if (cache->error.empty()) {
+                cache->ids = std::move(ids);
+                for (const auto& item : firstPage) cache->headers[item.uid] = item;
+                pruneHeaders(*cache);
+                cache->lastSuccess = timestamp();
+            }
             // Both success and failure count as a refresh so a slow or broken
             // server is not hammered on every 2-second page poll.
             cache->lastRefresh = std::chrono::steady_clock::now();
         }
+    }
+    static void pruneHeaders(MailboxCache& cache) {
+        std::set<std::uint64_t> keep(cache.ids.begin(), cache.ids.end());
+        if (cache.searchValid) keep.insert(cache.searchIds.begin(), cache.searchIds.end());
+        for (auto it = cache.headers.begin(); it != cache.headers.end();) {
+            if (keep.count(it->first)) ++it;
+            else it = cache.headers.erase(it);
+        }
+    }
+    // Fetches headers that are not cached yet for the requested UIDs, then
+    // returns the cached items in the same order. Runs under refreshMutex so
+    // concurrent page loads and refreshes never duplicate a FETCH.
+    std::vector<MailItem> headersFor(const std::string& mailbox, const Config& cfg, const std::vector<std::uint64_t>& slice) {
+        auto cache = cacheFor(mailbox);
+        std::lock_guard<std::mutex> serialize(cache->refreshMutex);
+        std::vector<std::uint64_t> missing;
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            for (auto uid : slice) if (!cache->headers.count(uid)) missing.push_back(uid);
+        }
+        if (!missing.empty() && cfg.ready()) {
+            auto fetched = fetchHeadersForIds(cfg, missing);
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            for (const auto& item : fetched) cache->headers[item.uid] = item;
+        }
+        std::vector<MailItem> items;
+        std::lock_guard<std::mutex> lock(cache->mutex);
+        items.reserve(slice.size());
+        for (auto uid : slice) {
+            auto found = cache->headers.find(uid);
+            if (found != cache->headers.end()) items.push_back(found->second);
+        }
+        return items;
     }
     // Runs one refresh on a detached worker whose lifetime is tracked by activeJobs,
     // so hot config updates never block on a slow or unreachable server.
@@ -168,30 +225,31 @@ struct AccountState {
             try { performRefresh(mailbox, true); } catch (...) {}
         }).detach();
     }
-    std::pair<Inbox, std::string> search(const std::string& mailbox, const std::string& query) {
+    std::pair<std::vector<std::uint64_t>, std::string> searchIds(const std::string& mailbox, const std::string& query) {
         auto cfg = scopedConfig(mailbox);
         auto cache = cacheFor(mailbox);
         std::lock_guard<std::mutex> serialize(cache->searchMutex);
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
             if (cache->searchValid && cache->searchQuery == query && cache->searchStamp >= cache->lastRefresh)
-                return {cache->searchInbox, cache->searchError};
+                return {cache->searchIds, cache->searchError};
         }
-        Inbox found;
+        std::vector<std::uint64_t> found;
         std::string failure;
         try {
-            found = fetchSearch(cfg, query);
+            found = fetchSearchIds(cfg, query);
         } catch (const std::exception& e) {
             failure = redact(e.what());
             log("ERROR", cfg.section + " / " + mailbox + " search: " + failure);
         }
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
-            cache->searchInbox = found;
+            cache->searchIds = found;
             cache->searchQuery = query;
             cache->searchError = failure;
             cache->searchStamp = std::chrono::steady_clock::now();
             cache->searchValid = true;
+            pruneHeaders(*cache);
         }
         return {std::move(found), std::move(failure)};
     }
@@ -203,17 +261,10 @@ struct AccountState {
         std::lock_guard<std::mutex> serialize(cache->refreshMutex);
         markMessageSeen(cfg, uid, seen);
         std::lock_guard<std::mutex> lock(cache->mutex);
-        bool updated = false;
-        auto apply = [&](Inbox& box) {
-            for (auto& item : box.items) {
-                if (item.uid != uid) continue;
-                item.seen = seen;
-                updated = true;
-            }
-        };
-        apply(cache->inbox);
-        if (cache->searchValid) apply(cache->searchInbox);
-        return updated;
+        auto found = cache->headers.find(uid);
+        if (found == cache->headers.end()) return false;
+        found->second.seen = seen;
+        return true;
     }
     Json folders(bool force) {
         std::uint64_t generation;
@@ -288,7 +339,7 @@ struct AccountState {
         }
         bool connectionChanged = old.server != next.server || old.imapPort != next.imapPort ||
             old.username != next.username || old.password != next.password || old.security != next.security ||
-            old.proxy != next.proxy || old.mailbox != next.mailbox || old.maxMessages != next.maxMessages;
+            old.proxy != next.proxy || old.mailbox != next.mailbox;
         if (connectionChanged) {
             {
                 std::lock_guard<std::mutex> lock(cachesMutex);
@@ -401,31 +452,49 @@ public:
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.
-    Json snapshot(const std::string& section, const std::string& mailbox, const std::string& query) {
+    // Returns one page of the descending UID list; pass before_uid to load
+    // older messages and limit to ask for the already loaded window on polls.
+    Json snapshot(const std::string& section, const std::string& mailbox, const std::string& query,
+                  std::uint64_t beforeUid, std::size_t limit) {
         auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
         auto target = mailbox.empty() ? cfg.mailbox : mailbox;
         if (cfg.ready()) state->performRefresh(target, false);
         auto cache = state->cacheFor(target);
-        Inbox view;
+        std::vector<std::uint64_t> ids;
         std::string searchError;
         if (!query.empty() && cfg.ready()) {
-            auto result = state->search(target, query);
-            view = std::move(result.first);
+            auto result = state->searchIds(target, query);
+            ids = std::move(result.first);
             searchError = std::move(result.second);
         }
         bool refreshing, configured = cfg.ready();
         std::string lastSuccess, error;
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
-            if (query.empty()) view = cache->inbox;
+            if (query.empty() || !cfg.ready()) ids = cache->ids;
             refreshing = cache->refreshing;
             lastSuccess = cache->lastSuccess;
             error = searchError.empty() ? cache->error : searchError;
         }
+        // ids is sorted newest first. With before_uid, the page starts at the
+        // first UID strictly older than the cursor.
+        std::size_t start = 0;
+        if (beforeUid) {
+            auto found = std::lower_bound(ids.begin(), ids.end(), beforeUid,
+                [](std::uint64_t uid, std::uint64_t value) { return uid > value; });
+            start = static_cast<std::size_t>(found - ids.begin());
+            if (start < ids.size() && ids[start] == beforeUid) ++start;
+        }
+        auto pageLimit = limit ? limit : kPageSize;
+        auto count = std::min(pageLimit, ids.size() - start);
+        std::vector<std::uint64_t> slice(ids.begin() + static_cast<std::ptrdiff_t>(start),
+                                         ids.begin() + static_cast<std::ptrdiff_t>(start + count));
+        auto view = state->headersFor(target, cfg, slice);
+        bool hasMore = start + count < ids.size();
         auto items = Json::array();
-        for (const auto& item : view.items) items.push_back(itemJson(item));
+        for (const auto& item : view) items.push_back(itemJson(item));
         auto accounts = Json::array();
         {
             std::lock_guard<std::mutex> lock(appMutex);
@@ -433,9 +502,10 @@ public:
         }
         return {{"configured", configured}, {"account", cfg.username},
                 {"section", cfg.section}, {"mailbox", target}, {"query", query},
-                {"refresh_interval", cfg.refreshSeconds}, {"max_messages", cfg.maxMessages},
+                {"refresh_interval", cfg.refreshSeconds},
                 {"refreshing", refreshing}, {"last_success", lastSuccess}, {"error", error},
-                {"total", view.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
+                {"total", ids.size()}, {"has_more", hasMore},
+                {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
     Json settings() const {
         Json http, accounts = Json::array();
@@ -816,7 +886,6 @@ int run(const std::vector<fs::path>& arguments) {
                 ok = ok && addField(section, item, "proxy", "proxy", false);
                 ok = ok && addField(section, item, "mailbox", "mailbox", false);
                 ok = ok && addField(section, item, "refresh_interval", "refresh_interval", false);
-                ok = ok && addField(section, item, "max_messages", "max_messages", false);
                 ok = ok && addField(section, item, "max_message_mb", "max_message_mb", false);
                 ok = ok && addField(section, item, "max_attachment_mb", "max_attachment_mb", false);
                 ok = ok && addField(section, item, "timeout", "timeout", false);
@@ -927,8 +996,29 @@ int run(const std::vector<fs::path>& arguments) {
             catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
         });
         server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
-            try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"), request.get_param_value("q"))); }
-            catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
+            try {
+                std::uint64_t beforeUid = 0;
+                auto beforeText = request.get_param_value("before_uid");
+                if (!beforeText.empty()) {
+                    if (beforeText.size() > 10 || beforeText.find_first_not_of("0123456789") != std::string::npos)
+                        { respond(response, {{"error", "Invalid before_uid"}}, 400); return; }
+                    try { beforeUid = std::stoull(beforeText); } catch (...) { beforeUid = 0; }
+                    if (!beforeUid || beforeUid > 0xffffffffULL)
+                        { respond(response, {{"error", "Invalid before_uid"}}, 400); return; }
+                }
+                std::size_t limit = kPageSize;
+                auto limitText = request.get_param_value("limit");
+                if (!limitText.empty()) {
+                    if (limitText.size() > 4 || limitText.find_first_not_of("0123456789") != std::string::npos || limitText == "0")
+                        { respond(response, {{"error", "Invalid page limit"}}, 400); return; }
+                    limit = std::min<std::size_t>(static_cast<std::size_t>(std::stoul(limitText)), kMaxPageLimit);
+                }
+                respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"),
+                                                   request.get_param_value("q"), beforeUid, limit));
+            } catch (const std::exception& e) {
+                auto error = service.redact(e.what());
+                respond(response, {{"error", error}}, error == "Unknown account section" ? 404 : 502);
+            }
         });
         server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
             try {

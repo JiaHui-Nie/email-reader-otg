@@ -377,10 +377,6 @@ inline MailItem makeMailItem(const FetchRecord& record) {
     item.date = decodeHeader(header(h, "date"));
     return item;
 }
-struct Inbox {
-    std::vector<MailItem> items;
-    std::size_t total = 0;
-};
 inline std::vector<std::uint64_t> parseSearchIds(const std::string& raw) {
     std::vector<std::uint64_t> ids;
     std::istringstream lines(raw);
@@ -399,23 +395,9 @@ inline std::vector<std::uint64_t> parseSearchIds(const std::string& raw) {
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
 }
-inline Inbox fetchHeadersForIds(const Config& config, std::vector<std::uint64_t> ids) {
-    Inbox inbox;
-    inbox.total = ids.size();
-    if (ids.empty()) return inbox;
-    if (ids.size() > static_cast<std::size_t>(config.maxMessages)) ids.resize(config.maxMessages);
-    std::string set;
-    for (auto uid : ids) { if (!set.empty()) set += ','; set += std::to_string(uid); }
-    auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT SENDER)])", 16 * 1024 * 1024);
-    // A batch FETCH needs the UID to attribute each literal to its message.
-    for (const auto& record : parseFetch(raw)) if (record.hasLiteral && record.uid) inbox.items.push_back(makeMailItem(record));
-    // UIDs returned by SEARCH can all disappear before FETCH runs; an empty
-    // result is a valid inbox state rather than a failed refresh that keeps stale mail.
-    std::sort(inbox.items.begin(), inbox.items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
-    return inbox;
-}
-inline Inbox fetchInbox(const Config& config) {
-    return fetchHeadersForIds(config, parseSearchIds(requestImap(config, "UID SEARCH ALL", 32 * 1024 * 1024)));
+// Full UID list (newest first) used for paging; headers are fetched one page at a time.
+inline std::vector<std::uint64_t> fetchInboxIds(const Config& config) {
+    return parseSearchIds(requestImap(config, "UID SEARCH ALL", 32 * 1024 * 1024));
 }
 inline std::string imapQuote(const std::string& value) {
     std::string out = "\"";
@@ -426,14 +408,29 @@ inline std::string imapQuote(const std::string& value) {
     out += '"';
     return out;
 }
-inline Inbox fetchSearch(const Config& config, const std::string& query) {
-    if (query.empty()) return fetchInbox(config);
+inline std::vector<std::uint64_t> fetchSearchIds(const Config& config, const std::string& query) {
     if (query.size() > 100 || query.find_first_of("\r\n") != std::string::npos)
         throw std::runtime_error("Search query must be at most 100 characters on one line");
     auto quoted = imapQuote(query);
     auto command = "UID SEARCH CHARSET UTF-8 OR OR OR SUBJECT " + quoted + " FROM " + quoted
                  + " TO " + quoted + " TEXT " + quoted;
-    return fetchHeadersForIds(config, parseSearchIds(requestImap(config, command, 32 * 1024 * 1024)));
+    return parseSearchIds(requestImap(config, command, 32 * 1024 * 1024));
+}
+// Fetches headers only for the given UIDs (one page or a few missing entries).
+// Already fetched headers are kept in the caller's cache, so paging back and
+// forth and the regular refresh never redownload the same headers.
+inline std::vector<MailItem> fetchHeadersForIds(const Config& config, const std::vector<std::uint64_t>& ids) {
+    std::vector<MailItem> items;
+    if (ids.empty()) return items;
+    std::string set;
+    for (auto uid : ids) { if (!set.empty()) set += ','; set += std::to_string(uid); }
+    auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT SENDER)])", 16 * 1024 * 1024);
+    // A batch FETCH needs the UID to attribute each literal to its message.
+    for (const auto& record : parseFetch(raw)) if (record.hasLiteral && record.uid) items.push_back(makeMailItem(record));
+    // UIDs returned by SEARCH can all disappear before FETCH runs; a missing
+    // entry is skipped by the caller instead of failing the whole page.
+    std::sort(items.begin(), items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
+    return items;
 }
 
 // ---- BODYSTRUCTURE parsing so reading a message only downloads body and inline image parts ----

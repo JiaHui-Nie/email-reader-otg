@@ -390,11 +390,11 @@ appFrame.addEventListener('load', async () => {
     const expectedTip = app.t('refreshWithStatus', {status: app.t('lastSuccess', {time: '2026-12-26 10:00:00'})});
     check(await waitFor(() => folderDoc.getElementById('refresh').title === expectedTip),
       '鼠标悬浮刷新按钮时提示刷新与上次成功时间');
-    const expectedInbox = app.t('countTemplate', {folder: app.t('inbox'), total: 3, extra: ''});
+    const expectedInbox = app.t('countTemplate', {folder: app.t('inbox'), total: 2});
     check(await waitFor(() => listTitle.textContent === expectedInbox), '列表标题显示当前文件夹名称与邮件数量');
     const freshRows = Array.from(folderDoc.getElementById('subfolders').querySelectorAll('.tree-row'));
     freshRows.find(row => navigate(row) === 'Work/Projects').querySelector('.nav-row').click();
-    const expectedFolder = app.t('countTemplate', {folder: 'Work / Projects', total: 3, extra: ''});
+    const expectedFolder = app.t('countTemplate', {folder: 'Work / Projects', total: 2});
     check(await waitFor(() => listTitle.textContent === expectedFolder), '切换文件夹后列表标题更新为所选文件夹');
     await new Promise(resolve => setTimeout(resolve, 2300));
     check(listTitle.textContent === expectedFolder && listTitle.textContent !== expectedInbox,
@@ -464,9 +464,9 @@ appFrame.addEventListener('load', async () => {
       '打开设置后从 /api/settings 回填网页端口');
     check(!/重启|restart|样式预览|preview/i.test(modal.textContent), '设置弹窗不再包含“样式预览/需重启”等说明');
     check(cfg('cfgServer').value === 'imap.example.test' && cfg('cfgUsername').value === 'demo@example.test'
-      && cfg('cfgMaxMessages').value === '20' && cfg('cfgRemoteImages').value === 'false'
+      && cfg('cfgTimeout').value === '20' && !cfg('cfgMaxMessages') && cfg('cfgRemoteImages').value === 'false'
       && cfg('cfgSecurity').value === 'ssl' && cfg('cfgInterval').value === '30',
-      '账户表单回填当前配置值');
+      '账户表单回填当前配置值，且不再提供“显示最新邮件数”输入框');
     check(cfg('cfgPassword').type === 'password' && cfg('cfgPassword').value === ''
       && cfg('cfgPassword').placeholder === app.t('passwordPlaceholder'),
       '已保存的邮箱密码不会返回浏览器，密码框留空并使用“留空保持不变”占位提示');
@@ -474,14 +474,15 @@ appFrame.addEventListener('load', async () => {
       '访问密码未设置时占位提示提示填写访问密码');
     // 非法端口：服务端拒绝后在弹窗内显示错误，弹窗保持打开，不提示保存成功
     cfg('cfgHttpPort').value = '70000';
-    cfg('cfgMaxMessages').value = '7';
+    cfg('cfgTimeout').value = '25';
     cfg('settingsSave').click();
     check(await waitFor(() => !cfg('settingsError').hidden), '保存失败时在弹窗内显示错误信息');
     check(cfg('settingsError').textContent.includes('port') && !modal.hidden, '非法端口显示错误且弹窗保持打开');
     let posted = await (await fetch('/test-settings')).json();
-    check(posted.posted.length === 1 && posted.posted[0].http.port === '70000' && posted.posted[0].accounts[0].max_messages === '7'
+    check(posted.posted.length === 1 && posted.posted[0].http.port === '70000' && posted.posted[0].accounts[0].timeout === '25'
+      && !('max_messages' in posted.posted[0].accounts[0])
       && posted.posted[0].accounts[0].section === 'imap' && !('password' in posted.posted[0].accounts[0]),
-      '保存请求以 JSON 提交端口与限制字段，未填写密码时不提交密码字段');
+      '保存请求以 JSON 提交端口与超时字段，不再提交 max_messages，未填写密码时不提交密码字段');
     // 修正后保存：关闭弹窗、提示立即生效，并提交修改后的字段
     cfg('cfgHttpPort').value = httpPort;
     cfg('cfgRemoteImages').value = 'true';
@@ -493,15 +494,17 @@ appFrame.addEventListener('load', async () => {
     const saved = posted.posted[1];
     check(posted.posted.length === 2 && saved.http.port === httpPort && saved.http.allow_remote === 'false'
       && saved.http.bind === '0.0.0.0' && saved.http.open_browser === 'false' && saved.http.access_password === 'secret-pass'
-      && saved.accounts.length === 1 && saved.accounts[0].max_messages === '7' && saved.accounts[0].load_remote_images === 'true'
+      && saved.accounts.length === 1 && saved.accounts[0].timeout === '25' && !('max_messages' in saved.accounts[0])
+      && saved.accounts[0].load_remote_images === 'true'
       && saved.accounts[0].server === 'imap.example.test' && saved.accounts[0].account === 'demo@example.test'
       && !('password' in saved.accounts[0]),
       '保存请求包含修改后的账户与 HTTP 字段及新访问密码，不重复提交已保存的邮箱密码');
     // 重新打开：显示保存后的新值，密码类字段不在浏览器回显
     folderDoc.getElementById('settings').click();
-    check(await waitFor(() => !modal.hidden && cfg('cfgMaxMessages') && cfg('cfgMaxMessages').value === '7'
+    check(await waitFor(() => !modal.hidden && cfg('cfgTimeout') && cfg('cfgTimeout').value === '25'
+      && !cfg('cfgMaxMessages')
       && cfg('cfgRemoteImages').value === 'true' && cfg('cfgHttpPort').value === httpPort && cfg('cfgAccessPassword').value === ''),
-      '重新打开设置显示服务器回填的已保存值');
+      '重新打开设置显示服务器回填的已保存值且无 max_messages 字段');
     check(cfg('settingsError').hidden && cfg('cfgAccessPassword').value === ''
       && cfg('cfgAccessPassword').placeholder === app.t('passwordPlaceholder') && cfg('cfgPassword').value === '',
       '访问密码不回显浏览器，改为“留空保持不变”占位提示且旧错误已清除');
@@ -744,6 +747,71 @@ appFrame.addEventListener('load', async () => {
       && enPack.markRead === 'Mark as read' && enPack.markUnread === 'Mark as unread'
       && zhPack.markRead === '标为已读' && zhPack.markUnread === '标为未读',
       '中英文语言包键集一致并包含标为已读/未读文案');
+    // 分页：首屏 50 封，加载更多逐页追加并保持节点与滚动位置，失败可重试，轮询不清空已加载页
+    const inboxNavRow = layoutDoc.querySelector('.folders .folders-group > .nav-row[data-folder="INBOX"]');
+    await fetch('/test-messages?mode=paged');
+    inboxNavRow.click();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 50
+      && layoutDoc.getElementById('count').textContent === app.t('countTemplate', {folder: app.t('inbox'), total: 120})),
+      '分页列表首屏只加载最新 50 封，标题显示文件夹邮件总数');
+    const footerEl = layoutDoc.getElementById('listFooter');
+    const loadMoreBtn = layoutDoc.getElementById('loadMore');
+    check(!footerEl.hidden && layoutDoc.getElementById('listLoaded').textContent === app.t('loadedSummary', {loaded: 50, total: 120})
+      && !loadMoreBtn.hidden && !loadMoreBtn.disabled && loadMoreBtn.textContent === app.t('loadMore'),
+      '列表底部显示已加载/总数与“加载更多”按钮');
+    const firstMailNode = layoutDoc.querySelector('#list .mail');
+    check(firstMailNode.dataset.uid === '320' && layoutDoc.querySelector('#list .mail:last-child').dataset.uid === '271'
+      && !firstMailNode.classList.contains('unread') && layoutDoc.querySelector('#list .mail:last-child').classList.contains('unread'),
+      '首页按最新到最旧顺序显示 50 封，并保留服务端已读状态');
+    listEl.scrollTop = 150;
+    loadMoreBtn.click();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 100),
+      '点击“加载更多”后追加下一页 50 封');
+    check(layoutDoc.querySelector('#list .mail') === firstMailNode
+      && layoutDoc.querySelector('#list .mail:last-child').dataset.uid === '221'
+      && Math.abs(listEl.scrollTop - 150) <= 1
+      && layoutDoc.getElementById('listLoaded').textContent === app.t('loadedSummary', {loaded: 100, total: 120}),
+      '加载更多只追加新条目，已有节点与滚动位置保持不变');
+    await app.poll();
+    check(layoutDoc.querySelectorAll('#list .mail').length === 100 && layoutDoc.querySelector('#list .mail') === firstMailNode,
+      '轮询合并已加载窗口，不清空已加载的旧页');
+    await fetch('/test-messages?fail_more=1');
+    loadMoreBtn.click();
+    check(await waitFor(() => !layoutDoc.getElementById('notice').hidden
+      && layoutDoc.getElementById('notice').textContent === app.t('noticeLoadMoreError', {error: 'Simulated page load failure'})),
+      '加载更多失败时显示错误提示');
+    check((await waitFor(() => !loadMoreBtn.disabled))
+      && layoutDoc.querySelectorAll('#list .mail').length === 100
+      && layoutDoc.getElementById('listLoaded').textContent === app.t('loadedSummary', {loaded: 100, total: 120}),
+      '加载更多失败不清空已有列表并可重新操作');
+    layoutDoc.getElementById('notice').hidden = true;
+    await fetch('/test-messages?fail_more=0');
+    loadMoreBtn.click();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 120),
+      '重试后加载到最后一页全部 120 封');
+    check(footerEl.hidden && layoutDoc.querySelector('#list .mail:last-child').dataset.uid === '201'
+      && layoutDoc.querySelector('#list .mail') === firstMailNode,
+      '全部加载后隐藏已加载统计与按钮，已有节点保持不变');
+    // 搜索同样使用分页并显示匹配总数
+    const searchInputEl = layoutDoc.getElementById('searchInput');
+    searchInputEl.value = '批量邮件 30';
+    searchInputEl.dispatchEvent(new app.Event('input', {bubbles: true}));
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 10
+      && layoutDoc.getElementById('count').textContent === app.t('searchResults', {q: '批量邮件 30', total: 10})
+      && layoutDoc.getElementById('listFooter').hidden),
+      '搜索邮件时分页返回匹配结果并显示匹配总数');
+    layoutDoc.getElementById('searchClear').click();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 50
+      && layoutDoc.getElementById('count').textContent === app.t('countTemplate', {folder: app.t('inbox'), total: 120})),
+      '清除搜索后恢复文件夹分页列表');
+    await fetch('/test-messages?mode=default');
+    const projectBackRow = Array.from(layoutDoc.querySelectorAll('#subfolders .tree-row'))
+      .find(row => row.querySelector('.nav-row').dataset.folder === 'Work/Projects');
+    projectBackRow.querySelector('.nav-row').click();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 2
+      && !!layoutDoc.querySelector('#list .mail[data-uid="101"]')
+      && layoutDoc.querySelector('#list .mail[data-uid="101"]') !== firstMailNode),
+      '恢复默认邮件夹具用于后续窄屏测试');
     // 移动端 ≤800px：单页切换、返回恢复列表滚动位置与侧栏抽屉
     const appEl = layoutDoc.getElementById('app');
     const sidebar = layoutDoc.getElementById('sidebar');

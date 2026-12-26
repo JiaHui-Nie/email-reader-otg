@@ -32,8 +32,7 @@
   "switchAccount": "Switch account",
   "lastSuccess": "Last success {time}",
   "waitingFirst": "Waiting for first fetch",
-  "countTemplate": "{folder} · {total} messages{extra}",
-  "countExtra": " (showing latest {n})",
+  "countTemplate": "{folder} · {total} messages",
   "noticeUnconfigured": "Fill in the mail server, account and password in Settings; saved changes take effect immediately. Use the IMAP authorization code or app password from your mail provider.",
   "noticeApplying": "Applying the new network settings...",
   "noticeRebindFailed": "The server did not respond on the new port or bind address. Check the port and bind address.",
@@ -105,7 +104,6 @@
   "mailbox": "Default folder",
   "mailboxPlaceholder": "INBOX",
   "refreshInterval": "Min refresh interval (s)",
-  "maxMessages": "Latest messages to show",
   "maxMb": "Body size limit per message (MB)",
   "timeout": "Request timeout (s)",
   "remoteImages": "Load remote images in HTML mode",
@@ -115,7 +113,7 @@
   "idleYes": "Yes (requires server support)",
   "searchPlaceholder": "Search subject, sender, body…",
   "searchClear": "Clear search",
-  "searchResults": "Search “{q}” · {total} messages{extra}",
+  "searchResults": "Search “{q}” · {total} messages",
   "findInMessage": "Find in message",
   "findPrev": "Previous",
   "findNext": "Next",
@@ -129,5 +127,9 @@
   "loginPassword": "Access password",
   "loginButton": "Sign in",
   "loginInvalid": "Wrong password, please try again",
-  "loginLocked": "Too many attempts, please wait and try again"
+  "loginLocked": "Too many attempts, please wait and try again",
+  "loadMore": "Load more",
+  "loadingMore": "Loading more…",
+  "loadedSummary": "Loaded {loaded} of {total}",
+  "noticeLoadMoreError": "Failed to load more: {error}"
 }

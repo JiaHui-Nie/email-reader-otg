@@ -504,22 +504,31 @@ def until(callback, description, timeout=20):
     raise AssertionError('Timed out: %s; %s' % (description, last_error))
 
 
+def http_section(port, **overrides):
+    values = {
+        'port': str(port), 'allow_remote': 'false', 'access_password': '',
+        'bind': '0.0.0.0', 'open_browser': 'false',
+    }
+    values.update(overrides)
+    return '[http]\n' + ''.join('%s = %s\n' % item for item in values.items())
+
+
+def account_section(name, port, **overrides):
+    values = {
+        'server': '127.0.0.1', 'port': str(port), 'username': 'reader@example.test',
+        'password': TEST_PASSWORD, 'security': 'none', 'proxy': '', 'mailbox': 'INBOX',
+        'refresh_interval': '1', 'max_message_mb': '1', 'max_attachment_mb': '50',
+        'timeout': '5', 'load_remote_images': 'false', 'high_fidelity': 'false', 'idle': 'false',
+    }
+    values.update(overrides)
+    return '[%s]\n' % name + ''.join('%s = %s\n' % item for item in values.items())
+
+
 def write_config(path, imap_port, http_port, configured=True):
-    text = '''[imap]
-server = %s
-port = %d
-username = %s
-password = %s
-security = none
-mailbox = INBOX
-refresh_interval = 1
-max_messages = 2
-max_message_mb = 1
-timeout = 5
-[http]
-port = %d
-open_browser = false
-''' % ('127.0.0.1' if configured else '', imap_port, 'reader@example.test' if configured else '', TEST_PASSWORD if configured else '', http_port)
+    text = account_section('imap', imap_port,
+                           server='127.0.0.1' if configured else '',
+                           username='reader@example.test' if configured else '',
+                           password=TEST_PASSWORD if configured else '') + '\n' + http_section(http_port)
     path.write_text(text, encoding='utf-8-sig')
 
 
@@ -801,14 +810,15 @@ def run(executable):
                 assert request(http_port, '/api/refresh', 'POST')[0] == 202
                 until(lambda: request(http_port)[1]['total'] == 3, 'manual refresh')
                 data = request(http_port)[1]
-                assert [item['uid'] for item in data['messages']] == ['303', '202'], data
+                assert [item['uid'] for item in data['messages']] == ['303', '202', '101'], data
+                assert data['total'] == 3 and data['has_more'] is False, data
                 assert request(http_port, '/api/message/303')[0] == 502
                 assert request(http_port, '/api/message/999')[0] == 502
                 status, error = request(http_port, '/api/raw/303')
                 assert status == 502 and 'max_message_mb' in error['error'], (status, error)
                 status, error = request(http_port, '/api/raw/999')
                 assert status == 502 and 'no longer exists' in error['error'], (status, error)
-                print('PASS: manual refresh, newest-N limit, oversized body and deleted-message errors')
+                print('PASS: manual refresh, single-page list totals, oversized body and deleted-message errors')
 
                 with state.lock:
                     state.messages[404] = b'From: a@example.test\r\nSubject: underreported size\r\n\r\n' + b'x' * (1024 * 1024 + 131072)
@@ -831,7 +841,7 @@ def run(executable):
                     state.force_disconnect = True
                 request(http_port, '/api/refresh', 'POST')
                 until(lambda: 'login failed' in request(http_port)[1]['error'], 'login error surfaced')
-                assert len(request(http_port)[1]['messages']) == 2
+                assert [m['uid'] for m in request(http_port)[1]['messages']] == ['303', '202', '101']
                 with state.lock:
                     state.fail_login = False
                     state.messages.clear()
@@ -988,7 +998,7 @@ def run(executable):
                 write_config(proxy_config, imap.server_address[1], proxy_http_port)
                 proxy_config.write_text(proxy_config.read_text(encoding='utf-8-sig')
                     .replace('server = 127.0.0.1', 'server = imap.invalid')
-                    .replace('security = none', 'security = none\nproxy = http://127.0.0.1:%d' % proxy.server_address[1]), encoding='utf-8')
+                    .replace('proxy = ', 'proxy = http://127.0.0.1:%d' % proxy.server_address[1]), encoding='utf-8')
                 with log_path.open('wb') as output:
                     process = launch(executable, proxy_config, temp, output)
                     try:
@@ -1015,11 +1025,20 @@ def run(executable):
 
                 proxy_config.write_text(proxy_config.read_text(encoding='utf-8-sig')
                     .replace('server = 127.0.0.1', 'server = imap.invalid')
-                    .replace('security = none', 'security = none\nproxy = none'), encoding='utf-8')
+                    .replace('proxy = ', 'proxy = none'), encoding='utf-8')
                 with log_path.open('wb') as output:
                     process = launch(executable, proxy_config, temp, output, env=env)
                     try:
-                        until(lambda: 'Cannot resolve IMAP server' in request(proxy_http_port)[1].get('error', ''), 'proxy none overrides environment')
+                        # A DNS resolver or captive network may resolve imap.invalid,
+                        # so accept any direct-connection failure as long as the
+                        # environment proxy was bypassed and the mock was not reached.
+                        def direct_failure():
+                            code, data = request(proxy_http_port)
+                            return data if code == 200 and data.get('error') and not data.get('last_success') else None
+                        failed = until(direct_failure, 'proxy none overrides environment')
+                        assert len(proxy.connections) == before, proxy.connections
+                        assert 'Cannot resolve IMAP server' in failed['error'] or 'IMAP request failed' in failed['error'] \
+                            or 'Cannot connect' in failed['error'] or 'timed out' in failed['error'], failed
                     finally:
                         # The unresolvable host makes console signal delivery unreliable on Windows.
                         stop(process, wait=4, tolerate_undelivered=True)
@@ -1040,12 +1059,10 @@ def run(executable):
             }
         multi_port = unused_port()
         multi_config = temp / 'multi.ini'
-        def account_section(name, max_messages, extra=''):
-            return ('[%s]\nserver = 127.0.0.1\nport = %d\nusername = reader@example.test\npassword = %s\n'
-                    'security = none\nrefresh_interval = 1\nmax_messages = %d\n%s'
-                    % (name, imap.server_address[1], TEST_PASSWORD, max_messages, extra))
-        multi_config.write_text(account_section('imap', 2) + account_section('imap.Work', 1, 'load_remote_images = true\n')
-                                + '[http]\nport = %d\nopen_browser = false\n' % multi_port, encoding='utf-8-sig')
+        multi_config.write_text(
+            account_section('imap', imap.server_address[1]) + '\n' +
+            account_section('imap.Work', imap.server_address[1], load_remote_images='true') + '\n' +
+            http_section(multi_port), encoding='utf-8-sig')
         with log_path.open('wb') as output:
             process = launch(executable, multi_config, temp, output)
             try:
@@ -1113,10 +1130,117 @@ def run(executable):
         print('PASS: IMAP LIST folders and per-mailbox list/message isolation')
         print('PASS: server-side UID SEARCH across subject, sender and body')
 
-        multi_config.write_text(account_section('imap', 2) + account_section('imap', 1), encoding='utf-8-sig')
-        invalid = subprocess.run([str(executable), '--config', str(multi_config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
-        assert invalid.returncode == 1 and b'duplicate key' in invalid.stdout
-        print('PASS: duplicate keys inside the same section are still rejected')
+        # Startup config validation: a complete current-schema file is left
+        # untouched, while missing, invalid, duplicate, unknown or obsolete
+        # entries fall back to defaults and the file is rewritten in the latest
+        # template format. The repaired values are used even if rewriting fails.
+        valid_port = unused_port()
+        valid_config = temp / 'valid.ini'
+        write_config(valid_config, imap.server_address[1], valid_port)
+        original_valid = valid_config.read_text(encoding='utf-8-sig') + '\n; keep this custom comment\n'
+        valid_config.write_text(original_valid, encoding='utf-8')
+        valid_log = temp / 'valid.log'
+        with valid_log.open('wb') as output:
+            process = launch(executable, valid_config, temp, output)
+            try:
+                until(lambda: request(valid_port)[1].get('last_success'), 'valid config startup')
+            finally:
+                stop(process)
+        assert valid_config.read_text(encoding='utf-8') == original_valid
+        valid_output = valid_log.read_text(encoding='utf-8', errors='replace')
+        assert 'Config normalized and rewritten' not in valid_output, valid_output
+        print('PASS: complete valid config.ini is not rewritten at startup')
+
+        repair_port = unused_port()
+        repair_config = temp / 'repair.ini'
+        broken_text = (
+            'stray = 1\n'
+            '[]\n'
+            'server = ignored@example.test\n'
+            '[imap]\n'
+            'server = 127.0.0.1\n'
+            'port = %d\n'
+            'username = reader@example.test\n'
+            'password = %s\n'
+            'security = none\n'
+            'proxy = \n'
+            'mailbox = \n'
+            'refresh_interval = 0\n'
+            'max_messages = 7\n'
+            'max_attachment_mb = 0\n'
+            'timeout = never\n'
+            'high_fidelity = true\n'
+            'load_remote_images = maybe\n'
+            'mystery = 1\n'
+            'port = 1\n'
+            'this line has no equals sign\n'
+            '= missing key\n'
+            '[bogus]\n'
+            'server = 10.0.0.1\n'
+            '[http]\n'
+            'port = %d\n'
+            'allow_remote = true\n'
+            'access_password = \n'
+            'bind = not-an-ip\n'
+            'open_browser = false\n'
+        ) % (imap.server_address[1], TEST_PASSWORD, repair_port)
+        repair_config.write_text(broken_text, encoding='utf-8-sig')
+        repair_log = temp / 'repair.log'
+        with repair_log.open('wb') as output:
+            process = launch(executable, repair_config, temp, output)
+            try:
+                def repair_ready():
+                    code, data = request(repair_port)
+                    return data if code == 200 and data.get('last_success') else None
+                repaired = until(repair_ready, 'startup with broken config repaired and server running')
+                assert repaired['total'] == 1 and repaired['messages'][0]['uid'] == '101', repaired
+                assert 'max_messages' not in repaired, repaired
+            finally:
+                stop(process)
+        rewritten = repair_config.read_text(encoding='utf-8')
+        assert not rewritten.startswith('\ufeff') and rewritten.startswith('; Save this file as UTF-8')
+        for expected in ('[http]', '[imap]', 'port = %d' % repair_port, 'port = %d' % imap.server_address[1],
+                         'allow_remote = false', 'bind = 0.0.0.0', 'open_browser = false',
+                         'security = none', 'mailbox = INBOX', 'refresh_interval = 30',
+                         'max_message_mb = 20', 'max_attachment_mb = 50', 'timeout = 30',
+                         'load_remote_images = false', 'high_fidelity = true', 'idle = false'):
+            assert expected in rewritten, (expected, rewritten)
+        for dropped in ('max_messages', 'mystery', '\nport = 1\n', 'this line has no equals sign',
+                        '[bogus]', '[]', 'stray', 'not-an-ip', '= missing key'):
+            assert dropped not in rewritten, (dropped, rewritten)
+        assert rewritten.count('[imap]') == 1 and rewritten.count('[http]') == 1, rewritten
+        repair_output = repair_log.read_text(encoding='utf-8', errors='replace')
+        for warning in ('duplicate key imap.port skipped', 'unused or obsolete key max_messages removed',
+                        'refresh_interval is invalid; using default 30',
+                        'allow_remote = true requires http.access_password; using allow_remote = false',
+                        'Config normalized and rewritten'):
+            assert warning in repair_output, (warning, repair_output)
+        assert TEST_PASSWORD not in repair_output, repair_output
+        print('PASS: invalid, missing, duplicate, unknown and obsolete config entries fall back to defaults and are rewritten')
+
+        fallback_port = unused_port()
+        fallback_config = temp / 'fallback.ini'
+        write_config(fallback_config, imap.server_address[1], fallback_port)
+        fallback_text = fallback_config.read_text(encoding='utf-8-sig').replace('max_attachment_mb = 50\n', '')
+        fallback_config.write_text(fallback_text, encoding='utf-8-sig')
+        blocking = temp / 'fallback.ini.tmp'
+        blocking.mkdir()
+        fallback_log = temp / 'fallback.log'
+        try:
+            with fallback_log.open('wb') as output:
+                process = launch(executable, fallback_config, temp, output)
+                try:
+                    until(lambda: request(fallback_port)[1].get('last_success'), 'startup after failed config rewrite')
+                    code, fallback_settings = request(fallback_port, '/api/settings')
+                    assert code == 200 and fallback_settings['accounts'][0]['max_attachment_mb'] == 50, fallback_settings
+                finally:
+                    stop(process)
+        finally:
+            blocking.rmdir()
+        assert fallback_config.read_text(encoding='utf-8-sig') == fallback_text
+        fallback_output = fallback_log.read_text(encoding='utf-8', errors='replace')
+        assert 'Cannot rewrite normalized config' in fallback_output and 'continuing with repaired in-memory settings' in fallback_output, fallback_output
+        print('PASS: failed config rewrite still starts with the repaired in-memory settings')
 
         # IMAP IDLE: only `idle = true` accounts start the watcher, and only when the
         # server advertises IDLE. A pushed EXISTS refreshes despite a long interval.
@@ -1129,7 +1253,7 @@ def run(executable):
         write_config(idle_config, imap.server_address[1], idle_port)
         idle_config.write_text(idle_config.read_text(encoding='utf-8-sig')
             .replace('refresh_interval = 1', 'refresh_interval = 3600')
-            .replace('timeout = 5', 'timeout = 5\nidle = true'), encoding='utf-8')
+            .replace('idle = false', 'idle = true'), encoding='utf-8')
         with state.lock:
             idle_base = len(state.commands)
         with log_path.open('wb') as output:
@@ -1180,19 +1304,33 @@ def run(executable):
         print('PASS: idle = true falls back to request-driven refresh when IDLE is not advertised')
 
         # Optional remote access: allow_remote requires access_password and gates the API behind a session.
+        # Editing the file so allow_remote = true has no password is repaired at startup.
         write_config(config, imap.server_address[1], http_port)
         base_text = config.read_text(encoding='utf-8-sig')
         remote_missing = temp / 'remote_missing.ini'
-        remote_missing.write_text(base_text.replace('[http]', '[http]\nallow_remote = true'), encoding='utf-8-sig')
-        fail = subprocess.run([str(executable), '--config', str(remote_missing), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
-        assert fail.returncode == 1 and b'access_password' in fail.stdout, fail.stdout
-        print('PASS: allow_remote = true without access_password is refused at startup')
+        remote_missing.write_text(base_text.replace('allow_remote = false', 'allow_remote = true'), encoding='utf-8-sig')
+        remote_missing_log = temp / 'remote_missing.log'
+        with remote_missing_log.open('wb') as output:
+            process = launch(executable, remote_missing, temp, output)
+            try:
+                code, data = until(lambda: (lambda r: r if r[0] == 200 and r[1].get('last_success') else None)(
+                    request(http_port)), 'allow_remote without password downgraded at startup')
+                assert data['configured'] is True, data
+            finally:
+                stop(process)
+        repaired_remote = remote_missing.read_text(encoding='utf-8')
+        assert '\nallow_remote = false\n' in repaired_remote and '\nallow_remote = true\n' not in repaired_remote, repaired_remote
+        missing_output = remote_missing_log.read_text(encoding='utf-8', errors='replace')
+        assert 'allow_remote = true requires http.access_password' in missing_output, missing_output
+        print('PASS: allow_remote = true without access_password is downgraded to false and rewritten at startup')
 
         remote_port = unused_port()
         remote_config = temp / 'remote.ini'
         write_config(remote_config, imap.server_address[1], remote_port)
         remote_config.write_text(remote_config.read_text(encoding='utf-8-sig')
-            .replace('open_browser = false', 'open_browser = false\nallow_remote = true\naccess_password = remote-secret\nbind = 127.0.0.1'), encoding='utf-8')
+            .replace('allow_remote = false', 'allow_remote = true')
+            .replace('access_password = ', 'access_password = remote-secret')
+            .replace('bind = 0.0.0.0', 'bind = 127.0.0.1'), encoding='utf-8')
         remote_origin = 'http://127.0.0.1:%d' % remote_port
         def remote_request(path, method='GET', body=None, headers=None):
             req = urllib.request.Request('http://127.0.0.1:%d%s' % (remote_port, path), data=body, method=method, headers=headers or {})
@@ -1274,7 +1412,7 @@ def run(executable):
                     'section': acc['section'], 'server': acc['server'], 'port': str(acc['port']),
                     'account': acc['account'], 'security': acc['security'], 'proxy': acc['proxy'],
                     'mailbox': acc['mailbox'], 'refresh_interval': str(acc['refresh_interval']),
-                    'max_messages': str(acc['max_messages']), 'max_message_mb': str(acc['max_message_mb']),
+                    'max_message_mb': str(acc['max_message_mb']),
                     'max_attachment_mb': str(acc['max_attachment_mb']), 'timeout': str(acc['timeout']),
                     'load_remote_images': 'true' if acc['load_remote_images'] else 'false',
                     'high_fidelity': 'true' if acc['high_fidelity'] else 'false',
@@ -1303,16 +1441,17 @@ def run(executable):
                 assert [a['section'] for a in settings_obj['accounts']] == ['imap']
                 account = settings_obj['accounts'][0]
                 assert account['password_set'] is True and 'password' not in account, account
-                assert account['max_messages'] == 2 and account['load_remote_images'] is False, account
+                assert 'max_messages' not in account and account['load_remote_images'] is False, account
+                assert 'max_messages' not in settings_obj['http'], settings_obj['http']
                 until(lambda: request(settings_port)[1].get('total') == 2, 'settings fixture loaded')
 
                 payload = settings_payload(settings_obj)
-                payload['accounts'][0]['max_messages'] = '1'
+                payload['accounts'][0]['refresh_interval'] = '2'
                 payload['accounts'][0]['load_remote_images'] = 'true'
                 payload['accounts'].append({
                     'section': 'imap.Work', 'server': '127.0.0.1', 'port': str(imap.server_address[1]),
                     'account': 'reader@example.test', 'password': TEST_PASSWORD, 'security': 'none',
-                    'proxy': '', 'mailbox': 'INBOX', 'refresh_interval': '1', 'max_messages': '2',
+                    'proxy': '', 'mailbox': 'INBOX', 'refresh_interval': '1',
                     'max_message_mb': '1', 'max_attachment_mb': '50', 'timeout': '5',
                     'load_remote_images': 'false', 'high_fidelity': 'false', 'idle': 'false'
                 })
@@ -1322,11 +1461,15 @@ def run(executable):
                 saved_text = settings_config.read_text(encoding='utf-8-sig')
                 assert '; keep this comment' in saved_text, saved_text
                 assert 'password = %s' % TEST_PASSWORD in saved_text, saved_text
-                assert 'max_messages = 1' in saved_text and 'load_remote_images = true' in saved_text, saved_text
+                assert 'refresh_interval = 2' in saved_text and 'load_remote_images = true' in saved_text, saved_text
+                assert 'max_messages' not in saved_text, saved_text
                 assert '[imap.Work]' in saved_text, saved_text
                 code, after = request(settings_port)
-                assert code == 200 and after['max_messages'] == 1 and len(after['messages']) == 1 and after['total'] == 2, after
+                assert code == 200 and 'max_messages' not in after and len(after['messages']) == 2 and after['total'] == 2, after
                 assert [a['section'] for a in after['accounts']] == ['imap', 'imap.Work'], after['accounts']
+                assert all('max_messages' not in a for a in after['accounts']), after['accounts']
+                saved_settings = request(settings_port, '/api/settings')[1]
+                assert saved_settings['accounts'][0]['refresh_interval'] == 2, saved_settings['accounts'][0]
                 code, message = request(settings_port, '/api/message/101')
                 assert code == 200 and message['load_remote_images'] is True, message
                 def work_ready():
@@ -1335,14 +1478,14 @@ def run(executable):
                 work = until(work_ready, 'hot-added account refresh')
                 assert work['section'] == 'imap.Work' and len(work['messages']) == 2, work
                 assert process.poll() is None
-                print('PASS: saving settings rewrites config.ini, preserves comments/passwords and hot-applies limits and new accounts')
+                print('PASS: saving settings rewrites config.ini, preserves comments/passwords and hot-applies options and new accounts')
 
                 bad_payload = settings_payload(until(settings_get, 'settings after save'))
-                bad_payload['accounts'][0]['max_messages'] = '0'
+                bad_payload['accounts'][0]['refresh_interval'] = '0'
                 code, bad = request(settings_port, '/api/settings', 'POST',
                                     {'Content-Type': 'application/json'}, json.dumps(bad_payload))
-                assert code == 400 and 'max_messages' in bad['error'], bad
-                assert 'max_messages = 1' in settings_config.read_text(encoding='utf-8-sig')
+                assert code == 400 and 'refresh_interval' in bad['error'], bad
+                assert 'refresh_interval = 2' in settings_config.read_text(encoding='utf-8-sig')
                 bad_payload = settings_payload(until(settings_get, 'settings after save'))
                 bad_payload['http']['allow_remote'] = 'true'
                 bad_payload['http']['bind'] = '127.0.0.1'
@@ -1377,11 +1520,133 @@ def run(executable):
         with state.lock:
             state.messages.pop(910, None)
 
+        # Pagination: 50 messages per page, before_uid cursors older pages, and
+        # headers are fetched lazily per page instead of for the whole mailbox.
+        with state.lock:
+            state.seen.clear()
+            state.seen.update({320, 300})
+            state.messages = {}
+            for uid in range(201, 321):
+                state.messages[uid] = (
+                    b'From: Bulk Sender <bulk@example.test>\r\nTo: reader@example.test\r\n'
+                    b'Subject: batch %d\r\nDate: Fri, 11 Dec 2026 10:00:00 +0800\r\n'
+                    b'Content-Type: text/plain; charset=utf-8\r\n\r\nbulk body %d\r\n' % (uid, uid))
+        paging_port = unused_port()
+        paging_config = temp / 'paging.ini'
+        write_config(paging_config, imap.server_address[1], paging_port)
+        paging_log = temp / 'paging.log'
+        with state.lock:
+            cmd_base = len(state.commands)
+        with paging_log.open('wb') as output:
+            process = launch(executable, paging_config, temp, output)
+            try:
+                def paging_ready():
+                    code, data = request(paging_port)
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 120 else None
+                first = until(paging_ready, 'paged inbox initial refresh')
+                assert len(first['messages']) == 50 and first['has_more'] is True and first['total'] == 120, first
+                assert 'max_messages' not in first, first
+                assert [m['uid'] for m in first['messages']] == [str(uid) for uid in range(320, 270, -1)], first
+                assert first['messages'][0]['seen'] is True and first['messages'][1]['seen'] is False, first['messages'][:2]
+                assert first['messages'][19]['seen'] is False and first['messages'][21]['seen'] is False
+                assert first['messages'][20]['uid'] == '300' and first['messages'][20]['seen'] is True, first['messages'][20]
+                assert first['accounts'][0]['section'] == 'imap'
+
+                def header_batches(since):
+                    with state.lock:
+                        commands = list(state.commands[since:])
+                    batches = []
+                    for command in commands:
+                        if command.startswith('UID FETCH') and 'HEADER.FIELDS' in command:
+                            batches.append([int(uid) for uid in command.split(' ', 3)[2].split(',')])
+                    return batches
+
+                startup_batches = header_batches(cmd_base)
+                assert any(batch == list(range(320, 270, -1)) for batch in startup_batches), startup_batches
+                assert all(len(batch) <= 50 for batch in startup_batches), startup_batches
+
+                cursor = first['messages'][-1]['uid']
+                code, second = request(paging_port, '/api/messages?before_uid=' + cursor)
+                assert code == 200 and second['has_more'] is True and second['total'] == 120, second
+                assert [m['uid'] for m in second['messages']] == [str(uid) for uid in range(270, 220, -1)], second
+                assert all(m['seen'] is False for m in second['messages'])
+                batches = header_batches(cmd_base)
+                assert batches[-1] == list(range(270, 220, -1)), batches
+                before_repeat = len(batches)
+                code, repeated = request(paging_port, '/api/messages?before_uid=' + cursor)
+                assert code == 200 and [m['uid'] for m in repeated['messages']] == [m['uid'] for m in second['messages']]
+                assert len(header_batches(cmd_base)) == before_repeat, header_batches(cmd_base)
+
+                code, third = request(paging_port, '/api/messages?before_uid=221')
+                assert code == 200 and third['has_more'] is False and third['total'] == 120, third
+                assert [m['uid'] for m in third['messages']] == [str(uid) for uid in range(220, 200, -1)], third
+                assert header_batches(cmd_base)[-1] == list(range(220, 200, -1))
+                code, empty = request(paging_port, '/api/messages?before_uid=201')
+                assert code == 200 and empty['messages'] == [] and empty['has_more'] is False and empty['total'] == 120, empty
+                code, gap = request(paging_port, '/api/messages?before_uid=275')
+                assert code == 200 and [m['uid'] for m in gap['messages']] == [str(uid) for uid in range(274, 224, -1)], gap
+
+                code, big = request(paging_port, '/api/messages?limit=500')
+                assert code == 200 and len(big['messages']) == 120 and big['has_more'] is False and big['total'] == 120, big
+                code, clamped = request(paging_port, '/api/messages?limit=1000')
+                assert code == 200 and len(clamped['messages']) == 120 and clamped['total'] == 120, clamped
+                for bad in ('0', 'abc', '10000', '-1'):
+                    code, error = request(paging_port, '/api/messages?limit=' + bad)
+                    assert code == 400 and 'Invalid page limit' in error['error'], (bad, code, error)
+                for bad in ('abc', '0', '4294967296', '99999999999'):
+                    code, error = request(paging_port, '/api/messages?before_uid=' + bad)
+                    assert code == 400 and 'Invalid before_uid' in error['error'], (bad, code, error)
+                print('PASS: message list pages newest-first with before_uid/limit and lazy per-page header fetches')
+
+                code, found = request(paging_port, '/api/messages?q=' + urllib.parse.quote('batch 2'))
+                assert code == 200 and found['total'] == 99 and found['has_more'] is True, found
+                assert [m['uid'] for m in found['messages']] == [str(uid) for uid in range(299, 249, -1)], found
+                code, found2 = request(paging_port, '/api/messages?q=' + urllib.parse.quote('batch 2') + '&before_uid=250')
+                assert code == 200 and found2['total'] == 99 and found2['has_more'] is False, found2
+                assert [m['uid'] for m in found2['messages']] == [str(uid) for uid in range(249, 200, -1)], found2
+                code, marked = request(paging_port, '/api/message/290/seen', 'POST',
+                                       {'Content-Type': 'application/json'}, json.dumps({'seen': True}))
+                assert code == 200 and marked == {'ok': True, 'uid': '290', 'seen': True}, marked
+                code, page1_seen = request(paging_port)
+                assert code == 200 and next(m for m in page1_seen['messages'] if m['uid'] == '290')['seen'] is True, page1_seen
+                code, search_seen = request(paging_port, '/api/messages?q=' + urllib.parse.quote('batch 290'))
+                assert code == 200 and search_seen['messages'][0]['uid'] == '290' and search_seen['messages'][0]['seen'] is True, search_seen
+                print('PASS: search results use the same pagination and reflect read-state changes')
+
+                with state.lock:
+                    state.messages[321] = (
+                        b'From: New Sender <new@example.test>\r\nTo: reader@example.test\r\n'
+                        b'Subject: batch 321 new\r\nDate: Fri, 11 Dec 2026 13:00:00 +0800\r\n'
+                        b'Content-Type: text/plain; charset=utf-8\r\n\r\nnew body\r\n')
+                def new_mail():
+                    code, data = request(paging_port, '/api/messages?limit=100')
+                    return data if code == 200 and data.get('total') == 121 and data.get('last_success') else None
+                window = until(new_mail, 'new mail visible in refreshed window', timeout=10)
+                assert [m['uid'] for m in window['messages']][:2] == ['321', '320'], window['messages'][:2]
+                assert len(window['messages']) == 100 and window['has_more'] is True, window
+                assert any(batch == [321] for batch in header_batches(cmd_base)), header_batches(cmd_base)
+                code, tail = request(paging_port, '/api/messages?before_uid=221')
+                assert code == 200 and tail['total'] == 121 and tail['has_more'] is False, tail
+                assert [m['uid'] for m in tail['messages']] == [str(uid) for uid in range(220, 200, -1)], tail
+                print('PASS: new mail joins the refreshed window and older pages keep their cursor')
+            finally:
+                stop(process)
+        with state.lock:
+            state.seen.clear()
+            state.messages = {101: sample_message()}
+
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')
-        invalid = subprocess.run([str(executable), '--config', str(config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
-        assert invalid.returncode == 1 and b'refresh_interval' in invalid.stdout
-        print('PASS: invalid configuration rejected with a useful message')
+        with log_path.open('wb') as output:
+            process = launch(executable, config, temp, output)
+            try:
+                until(lambda: request(http_port)[1].get('last_success'), 'invalid value repaired at startup')
+            finally:
+                stop(process)
+        repaired_config = config.read_text(encoding='utf-8')
+        assert 'refresh_interval = 30' in repaired_config and 'refresh_interval = 0' not in repaired_config, repaired_config
+        assert 'refresh_interval is invalid; using default 30' in log_path.read_text(encoding='utf-8', errors='replace')
+        print('PASS: invalid refresh_interval in config.ini is repaired to its default instead of refusing to start')
         imap.shutdown()
     print('ALL INTEGRATION CHECKS PASSED')
 
