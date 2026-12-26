@@ -79,6 +79,7 @@ class MailState:
         self.fetch_chunk_size = 0
         self.fail_fetch_completion = False
         self.reported_sizes = {}
+        self.search_delay = 0.0
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -114,6 +115,9 @@ class MockImap(socketserver.StreamRequestHandler):
                         count = len(state.messages)
                     self.send('* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* OK [UIDVALIDITY 42] Stable UIDs\r\n%s OK [READ-WRITE] SELECT completed\r\n' % (count, tag))
                 elif upper == 'UID SEARCH ALL':
+                    delay = self.server.state.search_delay
+                    if delay:
+                        time.sleep(delay)
                     with state.lock:
                         state.searches += 1
                         ids = sorted(state.messages)
@@ -444,6 +448,25 @@ def run(executable):
             finally:
                 stop(process)
         print('PASS: missing credentials still serve the setup page')
+
+        base_searches = state.searches
+        state.search_delay = 2.0
+        refresh_port = unused_port()
+        refresh_config = temp / 'refresh-queue.ini'
+        write_config(refresh_config, imap.server_address[1], refresh_port)
+        refresh_config.write_text(refresh_config.read_text(encoding='utf-8-sig')
+                                  .replace('refresh_interval = 1', 'refresh_interval = 60'), encoding='utf-8')
+        with log_path.open('wb') as output:
+            process = launch(executable, refresh_config, temp, output)
+            try:
+                until(lambda: request(refresh_port)[1].get('refreshing'), 'in-flight refresh')
+                assert request(refresh_port, '/api/refresh', 'POST')[0] == 202
+                until(lambda: state.searches >= base_searches + 2, 'refresh queued during in-flight refresh', timeout=12)
+                until(lambda: request(refresh_port)[1].get('last_success') and not request(refresh_port)[1].get('refreshing'), 'queued refresh finished')
+            finally:
+                stop(process)
+                state.search_delay = 0.0
+        print('PASS: manual refresh during an in-flight refresh triggers an immediate follow-up')
 
         with ProxyServer(('127.0.0.1', 0), ProxyHandler) as proxy:
             proxy.connections = []

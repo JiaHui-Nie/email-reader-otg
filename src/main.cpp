@@ -62,7 +62,10 @@ public:
     }
     bool requestRefresh() {
         if (!config_.ready()) return false;
-        { std::lock_guard<std::mutex> lock(mutex_); if (!refreshing_) requested_ = true; }
+        // Queue even while a refresh is running: the worker clears requested_
+        // at the start of each cycle, so the click triggers one immediate follow-up
+        // instead of being dropped until the next refresh interval expires.
+        { std::lock_guard<std::mutex> lock(mutex_); requested_ = true; }
         condition_.notify_one();
         return true;
     }
