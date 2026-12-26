@@ -227,6 +227,8 @@ class MailState:
         self.noop_drain_size = 0
         self.folder_messages = {}
         self.fetched_parts = []
+        self.idle_supported = False
+        self.idle_events = {}
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -255,7 +257,9 @@ class MockImap(socketserver.StreamRequestHandler):
                 if disconnect:
                     break
                 if upper == 'CAPABILITY':
-                    self.send('* CAPABILITY IMAP4rev1 UIDPLUS\r\n' + tag + ' OK CAPABILITY completed\r\n')
+                    with state.lock:
+                        caps = 'IMAP4rev1 UIDPLUS' + (' IDLE' if state.idle_supported else '')
+                    self.send('* CAPABILITY ' + caps + '\r\n' + tag + ' OK CAPABILITY completed\r\n')
                 elif upper.startswith('LOGIN '):
                     parts = shlex.split(command)
                     if len(parts) != 3 or parts[1] != 'reader@example.test' or parts[2] != TEST_PASSWORD or state.fail_login:
@@ -366,6 +370,31 @@ class MockImap(socketserver.StreamRequestHandler):
                         line = '* OK [DRAIN] ' + 'x' * 1000 + '\r\n'
                         self.send(line * (drain // len(line)))
                     self.send(tag + ' OK NOOP completed\r\n')
+                elif upper == 'IDLE' and state.idle_supported:
+                    self.send('+ idling\r\n')
+                    deadline = time.time() + 60
+                    disconnected = False
+                    while time.time() < deadline:
+                        with state.lock:
+                            events = state.idle_events.get(self.mailbox, [])
+                            state.idle_events[self.mailbox] = []
+                        for event in events:
+                            self.send(event)
+                        readable, _, _ = select.select([self.connection], [], [], 0.05)
+                        if not readable:
+                            continue
+                        incoming = self.connection.recv(4096)
+                        if not incoming:
+                            disconnected = True
+                            break
+                        text = incoming.decode('ascii', 'replace')
+                        with state.lock:
+                            state.commands.append(text.strip())
+                        if 'DONE' in text.upper():
+                            self.send(tag + ' OK IDLE terminated\r\n')
+                            break
+                    if disconnected:
+                        break
                 elif upper == 'LOGOUT':
                     self.send('* BYE closing\r\n' + tag + ' OK LOGOUT completed\r\n')
                     break
@@ -905,6 +934,67 @@ def run(executable):
         invalid = subprocess.run([str(executable), '--config', str(multi_config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
         assert invalid.returncode == 1 and b'duplicate key' in invalid.stdout
         print('PASS: duplicate keys inside the same section are still rejected')
+
+        # IMAP IDLE: only `idle = true` accounts start the watcher, and only when the
+        # server advertises IDLE. A pushed EXISTS refreshes despite a long interval.
+        state.idle_supported = True
+        with state.lock:
+            state.messages = {101: sample_message()}
+            state.idle_events.clear()
+        idle_port = unused_port()
+        idle_config = temp / 'idle.ini'
+        write_config(idle_config, imap.server_address[1], idle_port)
+        idle_config.write_text(idle_config.read_text(encoding='utf-8-sig')
+            .replace('refresh_interval = 1', 'refresh_interval = 3600')
+            .replace('timeout = 5', 'timeout = 5\nidle = true'), encoding='utf-8')
+        with state.lock:
+            idle_base = len(state.commands)
+        with log_path.open('wb') as output:
+            process = launch(executable, idle_config, temp, output)
+            try:
+                def idle_ready():
+                    code, data = request(idle_port)
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 1 else None
+                idle_ready_data = until(idle_ready, 'initial refresh with IDLE enabled')
+                until(lambda: any(command.strip().upper() == 'IDLE' for command in state.commands[idle_base:]), 'IDLE command issued')
+                until(lambda: b'IMAP IDLE listening' in log_path.read_bytes(), 'IDLE listening log')
+                # With refresh_interval = 3600 the cache is returned without touching the mailbox.
+                time.sleep(1.2)
+                code, cached = request(idle_port)
+                assert code == 200 and cached['total'] == 1 and cached['last_success'] == idle_ready_data['last_success'], cached
+                idles = [command.strip().upper() for command in state.commands[idle_base:]]
+                assert sum(1 for command in idles if command.startswith('UID SEARCH')) == 1, idles
+                pushed_message = (b'From: push@example.test\r\nTo: reader@example.test\r\nSubject: pushed mail\r\n'
+                                  b'Date: Fri, 11 Dec 2026 12:00:00 +0800\r\nContent-Type: text/plain; charset=utf-8\r\n'
+                                  b'Content-Transfer-Encoding: 8bit\r\n\r\nnew mail via IDLE\r\n')
+                with state.lock:
+                    state.messages[102] = pushed_message
+                    state.idle_events.setdefault('INBOX', []).append('* 2 EXISTS\r\n* 1 RECENT\r\n')
+                def pushed():
+                    code, data = request(idle_port)
+                    return data if code == 200 and data.get('total') == 2 else None
+                data = until(pushed, 'IDLE push refreshes the mailbox', timeout=8)
+                assert [m['uid'] for m in data['messages']] == ['102', '101'], data['messages']
+                assert data['messages'][0]['subject'] == 'pushed mail', data['messages']
+            finally:
+                stop(process)
+        with state.lock:
+            state.messages.pop(102, None)
+        state.idle_supported = False
+        print('PASS: IMAP IDLE push triggers immediate refresh despite the long refresh interval')
+
+        # Without IDLE in CAPABILITY the watcher backs off and normal polling still works.
+        with state.lock:
+            fallback_base = len(state.commands)
+        with log_path.open('wb') as output:
+            process = launch(executable, idle_config, temp, output)
+            try:
+                until(lambda: request(idle_port)[1].get('last_success'), 'fallback refresh without IDLE')
+                until(lambda: b'does not advertise IDLE' in log_path.read_bytes(), 'IDLE unsupported log')
+                assert not any(command.strip().upper() == 'IDLE' for command in state.commands[fallback_base:])
+            finally:
+                stop(process)
+        print('PASS: idle = true falls back to request-driven refresh when IDLE is not advertised')
 
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')
