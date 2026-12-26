@@ -1105,7 +1105,10 @@ def run(executable):
         with log_path.open('wb') as output:
             process = launch(executable, remote_config, temp, output)
             try:
-                code, session = request(remote_port, '/api/session')
+                def remote_ready():
+                    code, session = request(remote_port, '/api/session')
+                    return (code, session) if code == 200 else None
+                code, session = until(remote_ready, 'remote access server ready')
                 assert code == 200 and session == {'auth_required': True, 'authenticated': False}, session
                 code, page_html = request(remote_port, '/')
                 assert code == 200 and 'loginGate' in page_html and 'remote-secret' not in page_html
