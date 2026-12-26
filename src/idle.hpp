@@ -10,19 +10,19 @@ namespace mailapp {
 // dropping the connection and entering IDLE again. Pushed changes mark the
 // mailbox stale so the next page request refreshes without waiting for the
 // normal refresh interval.
-class IdleWatcher {
+class IdleWatcher final : public MailWatcher {
 public:
     IdleWatcher(const Config& config, std::function<void()> onChange)
         : config_(config), onChange_(std::move(onChange)) {}
-    ~IdleWatcher() { stop(); }
+    ~IdleWatcher() override { stop(); }
     IdleWatcher(const IdleWatcher&) = delete;
     IdleWatcher& operator=(const IdleWatcher&) = delete;
 
-    void start() {
+    void start() override {
         if (thread_.joinable()) return;
         thread_ = std::thread([this] { run(); });
     }
-    void stop() {
+    void stop() override {
         stopping_ = true;
         if (thread_.joinable()) thread_.join();
     }

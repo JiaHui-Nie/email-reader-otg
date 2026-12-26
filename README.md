@@ -90,7 +90,7 @@ When the mailbox configuration is empty, the web page still opens and prompts yo
 - `config.ini` in the repository root: configuration template, copied automatically next to the program at build time; an existing runtime configuration is preserved. If `config.ini` is missing next to the program at startup, a default configuration with the same content is generated.
 - `web/index.html`: the local web page; keep the `web` directory next to the program.
 - `web/i18n/`: interface language packs. `manifest.json` lists available languages, each with a JSON file mapping keys to page strings; adding a language only requires adding a JSON file and registering it in the manifest, with no C++ or HTML changes. The page selects a language from the browser by default; switch it in "Settings → Local service → Interface language", and the preference is saved in the current browser.
-- `src/`: C++ source code.
+- `src/`: C++ source code. `src/mail.hpp` defines the protocol-neutral mail backend interface (`MailBackend`) and shared message-header/folder types; `src/imap.hpp` is the IMAP implementation and `src/backend.hpp` selects the backend per account (all accounts currently use IMAP; POP3 will implement the same interface); `src/main.cpp` reads mailboxes only through that interface.
 - `third_party/`: pinned cpp-httplib 0.18.3 and nlohmann/json 3.11.3, both MIT-licensed; the libcurl license is included as well.
 - `CMakeLists.txt`: unified build entry point, replacing `build.bat`.
 - `tests/`: local integration tests using a virtual IMAP mailbox; no real mailbox password is needed.
