@@ -44,6 +44,9 @@ function render(html, parent) {
 appFrame.addEventListener('load', async () => {
   try {
     const app = appFrame.contentWindow;
+    check(await waitFor(() => app.t('settings') !== 'settings'
+      && app.document.querySelector('#settings .label')?.textContent === app.t('settings')),
+      '应用完成语言包加载与界面重绘');
     const pixel = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1cAAAAASUVORK5CYII=';
     const images = [{content_id: 'logo@email.test', location: 'images/logo.png', data_url: pixel}];
     const source = `<!doctype html><html lang="zh-CN" dir="ltr" class="email"><head>
