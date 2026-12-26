@@ -18,35 +18,40 @@ inline void respond(httplib::Response& response, const Json& value, int status =
 class MailService {
     const Config config_;
     mutable std::mutex mutex_;
-    std::condition_variable condition_;
-    std::thread worker_;
+    std::mutex refreshMutex_;
+    std::thread starter_;
     Inbox inbox_;
-    bool stopping_ = false, requested_ = false, refreshing_ = false;
+    bool refreshing_ = false;
+    std::chrono::steady_clock::time_point lastRefresh_{};
     std::string error_, lastSuccess_;
 
-    void work() {
-        std::unique_lock<std::mutex> lock(mutex_);
-        while (!stopping_) {
-            requested_ = false;
+    void performRefresh(bool force) {
+        std::lock_guard<std::mutex> serialize(refreshMutex_);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (!force && std::chrono::steady_clock::now() - lastRefresh_ < std::chrono::seconds(config_.refreshSeconds)) return;
             refreshing_ = true;
-            lock.unlock();
-            auto began = std::chrono::steady_clock::now();
-            Inbox fresh;
-            std::string error;
-            try {
-                log("INFO", "Refreshing IMAP inbox at " + config_.server + ':' + std::to_string(config_.imapPort));
-                fresh = fetchInbox(config_);
-                auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-                log("INFO", "Inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
-            } catch (const std::exception& e) {
-                error = redact(redact(e.what(), config_.password), config_.proxy);
-                log("ERROR", error);
-            }
-            lock.lock();
+        }
+        auto began = std::chrono::steady_clock::now();
+        Inbox fresh;
+        std::string error;
+        try {
+            log("INFO", "Refreshing IMAP inbox at " + config_.server + ':' + std::to_string(config_.imapPort));
+            fresh = fetchInbox(config_);
+            auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
+            log("INFO", "Inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
+        } catch (const std::exception& e) {
+            error = redact(redact(e.what(), config_.password), config_.proxy);
+            log("ERROR", error);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
             refreshing_ = false;
             error_ = std::move(error);
             if (error_.empty()) { inbox_ = std::move(fresh); lastSuccess_ = timestamp(); }
-            condition_.wait_for(lock, std::chrono::seconds(config_.refreshSeconds), [&] { return stopping_ || requested_; });
+            // Both success and failure count as a refresh so a slow or broken
+            // server is not hammered on every 2-second page poll.
+            lastRefresh_ = std::chrono::steady_clock::now();
         }
     }
 public:
@@ -54,28 +59,31 @@ public:
         if (!config_.ready()) error_ = "Fill in imap.server, imap.username and imap.password in config.ini, then restart the application.";
     }
     ~MailService() { stop(); }
-    void start() { if (config_.ready()) worker_ = std::thread([this] { work(); }); }
-    void stop() {
-        { std::lock_guard<std::mutex> lock(mutex_); stopping_ = true; }
-        condition_.notify_all();
-        if (worker_.joinable()) worker_.join();
+    void start() {
+        if (!config_.ready()) return;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            refreshing_ = true;
+            lastRefresh_ = std::chrono::steady_clock::now();
+        }
+        starter_ = std::thread([this] { performRefresh(true); });
     }
+    void stop() { if (starter_.joinable()) starter_.join(); }
     bool requestRefresh() {
         if (!config_.ready()) return false;
-        // Queue even while a refresh is running: the worker clears requested_
-        // at the start of each cycle, so the click triggers one immediate follow-up
-        // instead of being dropped until the next refresh interval expires.
-        { std::lock_guard<std::mutex> lock(mutex_); requested_ = true; }
-        condition_.notify_one();
+        performRefresh(true);
         return true;
     }
-    Json snapshot() const {
+    // Called only by GET /api/messages: refresh when the elapsed time since
+    // the last refresh reaches refresh_interval, otherwise return the cache.
+    Json snapshot() {
+        if (config_.ready()) performRefresh(false);
         std::lock_guard<std::mutex> lock(mutex_);
         auto items = Json::array();
         for (const auto& item : inbox_.items) items.push_back(itemJson(item));
         return {{"configured", config_.ready()}, {"account", config_.username}, {"mailbox", config_.mailbox},
                 {"refresh_interval", config_.refreshSeconds}, {"max_messages", config_.maxMessages},
-                {"refreshing", refreshing_ || requested_}, {"last_success", lastSuccess_}, {"error", error_},
+                {"refreshing", refreshing_}, {"last_success", lastSuccess_}, {"error", error_},
                 {"total", inbox_.total}, {"messages", std::move(items)}};
     }
     Json message(std::uint64_t uid) const {
@@ -177,7 +185,7 @@ int run(const std::vector<fs::path>& arguments) {
     log("INFO", "Config: " + configPath.u8string());
     log("INFO", "Server: http://localhost:" + std::to_string(config.httpPort));
     log("INFO", "Also available at http://127.0.0.1:" + std::to_string(config.httpPort));
-    log("INFO", "Refresh interval: " + std::to_string(config.refreshSeconds) + " s; press Ctrl+C to stop.");
+    log("INFO", "Minimum refresh interval: " + std::to_string(config.refreshSeconds) + " s; press Ctrl+C to stop.");
     if (!config.ready()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password, then restart.");
     service.start();
     if (config.openBrowser && !noBrowser && !openBrowser("http://localhost:" + std::to_string(config.httpPort)))
