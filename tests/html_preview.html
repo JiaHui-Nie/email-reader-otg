@@ -386,6 +386,9 @@ appFrame.addEventListener('load', async () => {
       && !/已保存|saved/i.test(pack.noticeApplying) && !/已保存|saved/i.test(pack.noticeRebindFailed)
       && !('plainText' in pack) && !('htmlBody' in pack)),
       '中英文语言包移除预览/重启说明、已保存提示与纯文本/HTML 切换文案，重新绑定提示不含“已保存”字样');
+    check(packs.every(pack => pack.folders && pack.backToList)
+      && JSON.stringify(Object.keys(packs[0]).sort()) === JSON.stringify(Object.keys(packs[1]).sort()),
+      '中英文语言包键集一致，并包含移动端文件夹与返回列表文案');
     folderDoc.getElementById('settings').click();
     check(await waitFor(() => !modal.hidden && cfg('cfgHttpPort') && cfg('cfgHttpPort').value === httpPort),
       '打开设置后从 /api/settings 回填网页端口');
@@ -537,6 +540,91 @@ appFrame.addEventListener('load', async () => {
     }
     const downloadReport = await (await fetch('/test-downloads')).json();
     check(downloadReport.raw.length === 0, '测试中拦截锚点点击，未实际请求原文下载');
+    // 移动端 ≤800px：单页切换、返回恢复列表滚动位置与侧栏抽屉
+    const appEl = layoutDoc.getElementById('app');
+    const sidebar = layoutDoc.getElementById('sidebar');
+    const backdrop = layoutDoc.getElementById('navBackdrop');
+    const mobileFolders = layoutDoc.getElementById('mobileFolders');
+    const mobileBack = layoutDoc.getElementById('mobileBack');
+    const asideEl = layoutDoc.querySelector('main aside');
+    sidebar.style.transition = 'none';
+    layoutDoc.getElementById('toggle').click();
+    check(sidebar.classList.contains('collapsed'), '桌面端仍可折叠侧栏（用于验证移动抽屉忽略折叠宽度）');
+    appFrame.style.width = '390px';
+    appFrame.style.height = '700px';
+    check(await waitFor(() => app.innerWidth === 390 && app.innerHeight === 700
+      && app.getComputedStyle(layoutDoc.getElementById('mobileBar')).display === 'flex'),
+      '窄屏视口启用移动端顶部操作栏');
+    mobileBack.click();
+    check(await waitFor(() => !appEl.classList.contains('mobile-reading')
+      && app.getComputedStyle(asideEl).display !== 'none' && app.getComputedStyle(readerEl).display === 'none'),
+      '窄屏默认只显示邮件列表，点击返回后从阅读页回到列表页');
+    check(app.getComputedStyle(mobileFolders).display !== 'none'
+      && app.getComputedStyle(mobileBack).display === 'none'
+      && mobileFolders.textContent.trim() === app.t('folders')
+      && mobileBack.textContent.trim() === app.t('backToList'),
+      '列表页顶部显示文件夹按钮，阅读页返回按钮隐藏，文案来自语言包');
+    check(sidebar.getBoundingClientRect().right <= 0.5 && app.getComputedStyle(backdrop).display === 'none',
+      '抽屉关闭时侧栏位于屏幕左侧外且不显示遮罩');
+    mobileFolders.click();
+    check(await waitFor(() => appEl.classList.contains('nav-open')
+      && sidebar.getBoundingClientRect().left >= -0.5) && mobileFolders.getAttribute('aria-expanded') === 'true',
+      '点击文件夹按钮从左侧滑出抽屉');
+    const openSide = sidebar.getBoundingClientRect();
+    check(Math.abs(openSide.width - 236) <= 1 && Math.abs(openSide.height - app.innerHeight) <= 1
+      && app.getComputedStyle(backdrop).display === 'block'
+      && !sidebar.classList.contains('collapsed'),
+      '抽屉展开为完整 236px 宽度并忽略桌面折叠状态，遮罩覆盖原列表');
+    backdrop.click();
+    check(!appEl.classList.contains('nav-open') && mobileFolders.getAttribute('aria-expanded') === 'false'
+      && app.getComputedStyle(backdrop).display === 'none',
+      '点击遮罩关闭抽屉并恢复文件夹按钮状态');
+    mobileFolders.click();
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    check(!appEl.classList.contains('nav-open'), '按 Esc 关闭移动端抽屉');
+    mobileFolders.click();
+    layoutDoc.querySelector('.folders .nav-row[data-folder="INBOX"]').click();
+    check(!appEl.classList.contains('nav-open') && await waitFor(() => !!liveMail()),
+      '选择文件夹后自动关闭抽屉并刷新列表');
+    mobileFolders.click();
+    layoutDoc.getElementById('settings').click();
+    check(!appEl.classList.contains('nav-open') && await waitFor(() => !modal.hidden),
+      '从抽屉打开设置后自动关闭抽屉');
+    folderDoc.getElementById('settingsCancel').click();
+    check(await waitFor(() => modal.hidden), '关闭设置后继续移动端单页测试');
+    listEl.style.paddingBottom = '1200px';
+    listEl.scrollTop = 180;
+    check(listEl.scrollTop >= 100, '窄屏邮件列表可滚动到下方位置');
+    mobileFolders.click();
+    check(await waitFor(() => appEl.classList.contains('nav-open')), '打开抽屉准备点击邮件');
+    liveMail().click();
+    check(await waitFor(() => appEl.classList.contains('mobile-reading') && !appEl.classList.contains('nav-open')),
+      '点击邮件后关闭抽屉并切换到全宽阅读页');
+    check(await waitFor(() => layoutDoc.getElementById('subject')
+      && layoutDoc.getElementById('subject').textContent === '测试邮件 101'),
+      '窄屏阅读页显示所选邮件正文');
+    check(app.getComputedStyle(asideEl).display === 'none' && app.getComputedStyle(readerEl).display === 'block'
+      && readerEl.getBoundingClientRect().width > 300
+      && app.getComputedStyle(mobileBack).display !== 'none'
+      && app.getComputedStyle(mobileFolders).display === 'none',
+      '窄屏阅读页隐藏列表并全宽显示正文，顶部切换为返回列表按钮');
+    mobileBack.click();
+    check(await waitFor(() => !appEl.classList.contains('mobile-reading')
+      && app.getComputedStyle(asideEl).display !== 'none' && app.getComputedStyle(readerEl).display === 'none'),
+      '点击返回列表切回邮件列表');
+    check(await waitFor(() => Math.abs(listEl.scrollTop - 180) <= 1),
+      '返回列表后恢复打开邮件前的滚动位置');
+    listEl.style.paddingBottom = '';
+    listEl.scrollTop = 0;
+    appFrame.style.width = '1000px';
+    appFrame.style.height = '600px';
+    check(await waitFor(() => app.innerWidth === 1000
+      && app.getComputedStyle(layoutDoc.getElementById('mobileBar')).display === 'none'
+      && app.getComputedStyle(asideEl).display !== 'none' && app.getComputedStyle(readerEl).display !== 'none'
+      && Math.abs(sidebar.getBoundingClientRect().width - 236) <= 1
+      && sidebar.getBoundingClientRect().left === 0),
+      '恢复桌面宽度后侧栏与双栏布局保持原样，移动操作栏隐藏');
+    sidebar.style.transition = '';
     appFrame.hidden = true;
     appFrame.style.display = '';
     appFrame.style.width = '';
