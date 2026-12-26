@@ -190,6 +190,44 @@ appFrame.addEventListener('load', async () => {
       && Array.from(htmlTools.children).every(el => el.tagName !== 'BUTTON' || el.classList.contains('remote-load')
         || el.textContent === app.t('findPrev') || el.textContent === app.t('findNext')),
       '正文工具栏不再提供纯文本 / HTML 正文切换按钮');
+    // 隐藏内容（如桌面/手机端各一份的隐藏块、隐藏摘要）不参与正文查找计数，也不会产生看不见的高亮
+    const hiddenFindSource = '<!doctype html><html><head><style>.sheet-hidden{display:none}</style></head><body>'
+      + '<p>可见段落与可见结尾</p>'
+      + '<div id="inline-hidden" style="display:none">隐藏<strong>可见</strong>摘要</div>'
+      + '<div class="sheet-hidden"><span>可见</span>样式表隐藏</div>'
+      + '<div style="visibility:hidden">可见不可见</div>'
+      + '<div style="opacity:0">可见透明</div>'
+      + '<div style="font-size:0">可见零字号</div>'
+      + '<div style="height:0;max-height:0;overflow:hidden">可见裁剪</div>'
+      + '<table><tr><td style="display:none"><div style="display:block">可见祖先行隐藏</div></td></tr></table>'
+      + '<div style="visibility:hidden"><span style="visibility:visible">可见覆盖</span>不可见</div>'
+      + '</body></html>';
+    app.showMessage({subject: '隐藏内容查找', from: '', to: '', date: '', text: '', html: hiddenFindSource, images: [], attachments: []});
+    const hiddenReader = app.document.getElementById('reader');
+    const hiddenReady = await waitFor(() => {
+      const current = hiddenReader.querySelector('iframe');
+      return current && current.contentDocument && current.contentDocument.getElementById('mail-find-style');
+    });
+    const hiddenFrame = hiddenReader.querySelector('iframe');
+    const hiddenFindInput = hiddenReader.querySelector('.tools input[type="search"]');
+    hiddenFindInput.value = '可见';
+    app.applyFind('可见');
+    const hiddenDocs = hiddenFrame.contentDocument;
+    const visibleFindMarks = Array.from(hiddenDocs.querySelectorAll('mark.mail-find'));
+    check(hiddenReady && visibleFindMarks.length === 3
+      && visibleFindMarks.every(mark => mark.textContent === '可见')
+      && !hiddenDocs.querySelector('#inline-hidden mark.mail-find')
+      && hiddenReader.querySelector('.find-status').textContent === app.t('findCount', {index: 1, total: 3}),
+      '正文内查找跳过 display:none、visibility:hidden、opacity:0、font-size:0 与零高度裁剪的隐藏内容，仅统计可见匹配');
+    app.stepFind(1);
+    check(hiddenReader.querySelector('.find-status').textContent === app.t('findCount', {index: 2, total: 3})
+      && visibleFindMarks[1].classList.contains('current'),
+      '隐藏内容被跳过后，下一个匹配只在可见匹配之间切换');
+    app.stepFind(1);
+    app.stepFind(1);
+    check(hiddenReader.querySelector('.find-status').textContent === app.t('findCount', {index: 1, total: 3})
+      && visibleFindMarks[0].classList.contains('current'),
+      '可见匹配切换到末尾后循环回到第一处');
     app.showMessage({subject: '仅纯文本', from: '', to: '', date: '', text: '只有纯文本正文', html: '', images: [], attachments: []});
     const textOnlyReader = app.document.getElementById('reader');
     check(textOnlyReader.querySelector('pre') && !textOnlyReader.querySelector('iframe')

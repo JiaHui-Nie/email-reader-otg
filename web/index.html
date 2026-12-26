@@ -1585,15 +1585,51 @@ function clearFindMarks() {
   }
   findMarks = []; findIndex = -1;
 }
+// A box that clips its zero-height content hides the whole subtree; opacity: 0 and
+// content-visibility: hidden do the same and cannot be undone by descendants.
+function findSubtreeHidden(element, cache) {
+  let hidden = cache.get(element);
+  if (hidden !== undefined) return hidden;
+  hidden = false;
+  const view = element.ownerDocument && element.ownerDocument.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(element);
+    const clipsVertically = /(?:hidden|clip)/.test(style.overflowY || '');
+    hidden = style.display === 'none' || parseFloat(style.opacity) === 0 || style.contentVisibility === 'hidden'
+      || (clipsVertically && (parseFloat(style.height) < 1 || parseFloat(style.maxHeight) < 1));
+  }
+  cache.set(element, hidden);
+  return hidden;
+}
+// Visibility and font-size are inherited computed values, so checking the text node's own
+// parent already accounts for descendants that override an ancestor's visibility: hidden.
+// Ancestor checks stop at the mail body root so page chrome around the reader is ignored.
+function findTextHidden(element, cache, root) {
+  if (!element) return true;
+  const view = element.ownerDocument && element.ownerDocument.defaultView;
+  if (view) {
+    const style = view.getComputedStyle(element);
+    if (style.visibility === 'hidden' || style.visibility === 'collapse' || parseFloat(style.fontSize) < 1) return true;
+  }
+  for (let node = element; node; node = node.parentElement) {
+    if (findSubtreeHidden(node, cache)) return true;
+    if (node === root) break;
+  }
+  return false;
+}
 function highlightTextNodes(root, term) {
   if (!root || !term) return;
   const doc = root.ownerDocument || document;
   const lowerTerm = term.toLowerCase();
+  const hiddenCache = new Map();
   const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       if (!node.nodeValue || !node.nodeValue.toLowerCase().includes(lowerTerm)) return NodeFilter.FILTER_REJECT;
       const parent = node.parentElement;
       if (!parent || parent.closest('script,style,noscript,textarea,mark.mail-find')) return NodeFilter.FILTER_REJECT;
+      // Hidden mail content (preheaders, desktop/mobile-only blocks) is not rendered, so
+      // matches inside it would inflate the count and show no visible highlight.
+      if (findTextHidden(parent, hiddenCache, root)) return NodeFilter.FILTER_REJECT;
       return NodeFilter.FILTER_ACCEPT;
     }
   });
