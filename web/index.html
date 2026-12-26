@@ -74,11 +74,7 @@
 
     /* 右侧内容区 */
     .workspace { flex: 1; min-width: 0; display: flex; flex-direction: column; }
-    .content-header { padding: 16px 28px; border-bottom: 1px solid #e2e7ef; background: white; display: flex; align-items: center; gap: 20px; }
-    h1 { font-size: 20px; margin: 0 0 4px; color: #1f4d86; }
-    .sub { color: #718096; font-size: 13px; overflow-wrap: anywhere; }
-    .header-info { flex: 1; }
-    .search-box { display: flex; align-items: center; gap: 4px; background: #f3f6fa; border: 1px solid #dfe6ef; border-radius: 8px; padding: 0 8px; flex: 0 1 320px; min-width: 200px; }
+    .search-box { display: flex; align-items: center; gap: 4px; background: #f3f6fa; border: 1px solid #dfe6ef; border-radius: 8px; padding: 0 8px; width: 100%; min-width: 0; }
     .search-box:focus-within { outline: 3px solid #82b7ff; outline-offset: 1px; }
     .search-box input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 7px 2px; font-size: 13px; color: #243247; outline: none; }
     .search-box input:focus-visible { outline: none; }
@@ -95,8 +91,9 @@
     #notice[hidden] { display: none; }
     main { display: grid; grid-template-columns: 340px minmax(0,1fr); margin: 18px 22px 22px; border: 1px solid #e0e6ee; border-radius: 10px; overflow: hidden; background: white; min-height: 73vh; }
     aside { border-right: 1px solid #e0e6ee; background: #fbfcfe; }
-    .list-title { font-size: 13px; padding: 15px 18px; font-weight: 600; color: #718096; border-bottom: 1px solid #e9edf3; }
-    #list { max-height: 76vh; overflow-y: auto; }
+    .list-title { font-size: 13px; padding: 15px 18px; font-weight: 600; color: #718096; border-bottom: 1px solid #e9edf3; overflow-wrap: anywhere; }
+    .list-search { padding: 10px 14px; border-bottom: 1px solid #e9edf3; }
+    #list { max-height: 69vh; overflow-y: auto; }
     .mail { background: transparent; border: 0; border-bottom: 1px solid #e9edf3; padding: 16px 18px; text-align: left; width: 100%; display: block; color: inherit; }
     .mail:hover { background: #f0f5fc; }
     .mail.selected { background: #e9f1fc; box-shadow: inset 3px 0 #2469b4; }
@@ -178,10 +175,13 @@
     <div class="sidebar-bottom" id="sidebarBottom"></div>
   </nav>
   <div class="workspace">
-    <div class="content-header"><div class="header-info"><h1 id="folderTitle" data-i18n="inbox">收件箱</h1><div class="sub" id="accountStatus">正在连接本地服务…</div></div><div class="search-box"><input id="searchInput" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="搜索主题、发件人、正文…" aria-label="搜索邮件"><button id="searchClear" type="button" data-i18n-title="searchClear" title="清除搜索" hidden>&times;</button></div></div>
     <div id="notice" role="status" hidden></div>
     <main>
-      <aside><div class="list-title" id="count" data-i18n="inbox">收件箱</div><div id="list"><div class="empty" data-i18n="loading">正在加载…</div></div></aside>
+      <aside>
+        <div class="list-title" id="count">收件箱</div>
+        <div class="list-search"><div class="search-box"><input id="searchInput" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="搜索主题、发件人、正文…" aria-label="搜索邮件"><button id="searchClear" type="button" data-i18n-title="searchClear" title="清除搜索" hidden>&times;</button></div></div>
+        <div id="list"><div class="empty" data-i18n="loading">正在加载…</div></div>
+      </aside>
       <section id="reader" aria-live="polite"><div class="empty" data-i18n-html="readerEmptyHtml">选择一封邮件，即可查看正文。<br>邮件内容仅供阅读。</div></section>
     </main>
   </div>
@@ -295,7 +295,6 @@ function applyStaticTexts() {
 }
 function rerenderUI() {
   applyStaticTexts();
-  $('folderTitle').textContent = folderLabel(activeFolder);
   accountBoxSignature = ''; listSignature = '';
   buildSidebar();
   updateAccount();
@@ -433,7 +432,7 @@ function renderAccountBox() {
       closeAccountMenu();
       renderAccountBox();
       activeFolder = acc.mailbox || 'INBOX';
-      $('folderTitle').textContent = folderLabel(activeFolder);
+      updateListTitle(true);
       clearSearch(true);
       updateAccount();
       renderList([]);
@@ -460,16 +459,7 @@ function closeAccountMenu() {
   if (caret) caret.classList.remove('open');
 }
 function updateAccount() {
-  const acc = activeAccount();
   renderAccountBox();
-  $('accountStatus').textContent = state && state.configured
-    ? t('statusTemplate', {
-        account: acc ? (acc.account || sectionName(acc)) : state.account,
-        mailbox: folderLabel(activeFolder),
-        interval: acc ? (acc.refresh_interval ?? state.refresh_interval) : state.refresh_interval,
-        status: state.refreshing ? t('refreshing') : (state.last_success ? t('lastSuccess', {time: state.last_success}) : t('waitingFirst'))
-      })
-    : t('unconfiguredStatus');
 }
 let collapsed = false;
 /* IMAP 文件夹名使用 modified UTF-7，仅解码用于显示；请求与配置仍使用服务器原始名称 */
@@ -626,7 +616,7 @@ function buildSidebar() {
 
   const bottom = $('sidebarBottom');
   bottom.replaceChildren();
-  const refresh = navRow('refresh', t('refresh'), t('refreshInbox'), {id: 'refresh'});
+  const refresh = navRow('refresh', t('refresh'), refreshTitle(), {id: 'refresh'});
   refresh.addEventListener('click', refreshInbox);
   const settings = navRow('settings', t('settings'), t('settings'), {id: 'settings'});
   settings.addEventListener('click', () => { $('settingsModal').hidden = false; renderSettings(); });
@@ -634,12 +624,12 @@ function buildSidebar() {
   toggle.addEventListener('click', toggleSidebar);
   bottom.append(refresh, settings, toggle);
   syncSidebarState();
+  renderRefresh();
 }
 function chooseFolder(row, label) {
   activeFolder = row.dataset.folder || label;
   selected = '';
   document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
-  $('folderTitle').textContent = label;
   $('count').textContent = label;
   const info = folderList.find(item => item.name.toLowerCase() === activeFolder.toLowerCase());
   if (info && !specialFor(info)) subfoldersOpen = true;
@@ -666,7 +656,7 @@ async function loadFolders() {
     const parts = info.name.split(folderDelimiter);
     for (let i = 1; i < parts.length; i++) closedFolders.delete(parts.slice(0, i).join(folderDelimiter));
   }
-  $('folderTitle').textContent = folderLabel(activeFolder);
+  updateListTitle(true);
   updateAccount();
   buildSidebar();
 }
@@ -787,17 +777,39 @@ function renderList(messages) {
     $('list').append(button);
   }
 }
-function renderStatus() {
-  if (!state) return;
-  updateAccount();
+function updateListTitle(folderOnly) {
+  const title = $('count');
+  if (!title) return;
+  const folder = folderLabel(activeFolder);
+  if (folderOnly || !state || !state.configured) { title.textContent = folder; return; }
   const extra = state.total > state.max_messages ? t('countExtra', {n: state.max_messages}) : '';
-  $('count').textContent = state.query
+  title.textContent = state.query
     ? t('searchResults', {q: state.query, total: state.total, extra})
-    : t('countTemplate', {total: state.total, extra});
-  $('refresh').disabled = !state.configured || state.refreshing;
-  const refreshLabel = state.refreshing ? t('refreshing') : t('refresh');
-  $('refresh').querySelector('.label').textContent = refreshLabel;
-  $('refresh').title = t('refreshInbox');
+    : t('countTemplate', {folder, total: state.total, extra});
+}
+function refreshStatusText() {
+  if (!state || !state.configured) return t('waitingFirst');
+  if (state.refreshing) return t('refreshing');
+  return state.last_success ? t('lastSuccess', {time: state.last_success}) : t('waitingFirst');
+}
+function refreshTitle() {
+  if (!state || !state.configured) return t('refresh');
+  return t('refreshWithStatus', {status: refreshStatusText()});
+}
+function renderRefresh() {
+  const button = $('refresh');
+  if (!button) return;
+  const refreshing = !!(state && state.refreshing);
+  button.disabled = !(state && state.configured) || refreshing;
+  const label = button.querySelector('.label');
+  if (label) label.textContent = refreshing ? t('refreshing') : t('refresh');
+  button.title = refreshTitle();
+}
+function renderStatus() {
+  updateAccount();
+  updateListTitle();
+  renderRefresh();
+  if (!state) return;
   notice(!state.configured ? t('noticeUnconfigured') : state.error ? t('noticeError', {error: state.error}) : '');
 }
 function sectionQuery() {
@@ -1390,7 +1402,7 @@ async function startApp() {
   const acc = activeAccount();
   if (acc && acc.mailbox && acc.mailbox !== activeFolder) {
     activeFolder = acc.mailbox;
-    $('folderTitle').textContent = folderLabel(activeFolder);
+    updateListTitle(true);
     await poll();
   }
   await loadFolders();

@@ -225,6 +225,25 @@ appFrame.addEventListener('load', async () => {
     folderDoc.querySelector('.my-folders').click();
     sub = folderDoc.getElementById('subfolders');
     check(sub.classList.contains('open') && sub.querySelectorAll('.tree-row').length === 5, '点击“我的文件夹”展开多级目录树');
+    // 布局与标题：content-header 已移除，搜索栏位于 list-title 下方，刷新按钮悬浮提示显示上次成功时间
+    const searchBox = folderDoc.querySelector('.search-box');
+    const listTitle = folderDoc.getElementById('count');
+    check(!folderDoc.querySelector('.content-header') && !folderDoc.getElementById('folderTitle')
+      && !folderDoc.getElementById('accountStatus'), '顶部 content-header 与旧状态栏已移除');
+    check(searchBox && folderDoc.querySelector('main aside').contains(searchBox)
+      && listTitle.nextElementSibling && listTitle.nextElementSibling.contains(searchBox), '总搜索栏移动到列表标题下方');
+    const expectedTip = app.t('refreshWithStatus', {status: app.t('lastSuccess', {time: '2026-12-26 10:00:00'})});
+    check(await waitFor(() => folderDoc.getElementById('refresh').title === expectedTip),
+      '鼠标悬浮刷新按钮时提示刷新与上次成功时间');
+    const expectedInbox = app.t('countTemplate', {folder: app.t('inbox'), total: 3, extra: ''});
+    check(await waitFor(() => listTitle.textContent === expectedInbox), '列表标题显示当前文件夹名称与邮件数量');
+    const freshRows = Array.from(folderDoc.getElementById('subfolders').querySelectorAll('.tree-row'));
+    freshRows.find(row => navigate(row) === 'Work/Projects').querySelector('.nav-row').click();
+    const expectedFolder = app.t('countTemplate', {folder: 'Work / Projects', total: 3, extra: ''});
+    check(await waitFor(() => listTitle.textContent === expectedFolder), '切换文件夹后列表标题更新为所选文件夹');
+    await new Promise(resolve => setTimeout(resolve, 2300));
+    check(listTitle.textContent === expectedFolder && listTitle.textContent !== expectedInbox,
+      '刷新与定时轮询后列表标题保持所选文件夹，不会回到收件箱');
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';
