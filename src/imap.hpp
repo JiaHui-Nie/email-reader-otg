@@ -334,7 +334,8 @@ inline Inbox fetchInbox(const Config& config) {
     for (auto uid : ids) { if (!set.empty()) set += ','; set += std::to_string(uid); }
     auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])", 16 * 1024 * 1024);
     for (const auto& record : parseFetch(raw)) if (record.hasLiteral) inbox.items.push_back(makeMailItem(record));
-    if (inbox.items.empty()) throw std::runtime_error("IMAP server returned no readable message headers; try refreshing again");
+    // UIDs returned by SEARCH can all disappear before FETCH runs; an empty
+    // result is a valid inbox state rather than a failed refresh that keeps stale mail.
     std::sort(inbox.items.begin(), inbox.items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
     return inbox;
 }
