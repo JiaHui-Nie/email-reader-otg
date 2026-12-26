@@ -297,6 +297,17 @@ inline bool isInlineImageType(const std::string& media) {
     };
     return types.count(media) != 0;
 }
+// Shared leaf classification for IMAP BODYSTRUCTURE and locally parsed MIME.
+inline void classifyMimePart(MimePart& part) {
+    part.inlineImage = isInlineImageType(part.mediaType) &&
+        (!part.contentId.empty() || !part.location.empty() || part.disposition == "inline");
+    if (part.disposition == "attachment") part.attachment = true;
+    else if (part.inlineImage) part.attachment = false;
+    else if (part.mediaType == "text/plain" || part.mediaType == "text/html") {
+        if (!part.filename.empty() && part.disposition != "inline") part.attachment = true;
+        else part.bodyText = true;
+    } else part.attachment = true;
+}
 inline void buildMessageBody(const std::vector<MimePart>& parts, const std::map<std::string, std::string>& literals, MessageBody& result) {
     for (const auto& part : parts) {
         if (!part.bodyText && !part.inlineImage) continue;
@@ -378,5 +389,81 @@ inline void extractMime(const std::string& raw, MessageBody& result, int depth =
         if (!target.empty()) target += "\n\n";
         target += decoded;
     }
+}
+
+// Local MIME tree used by protocols without server-side BODYSTRUCTURE (POP3):
+// parts are numbered like IMAP sections ("1", "1.2", ...) and literals hold
+// each leaf's body exactly as transmitted (transfer encoding still applied),
+// so the IMAP reader pipeline can consume both the same way.
+struct ParsedMime {
+    std::string header;                              // top-level header block
+    std::vector<MimePart> parts;
+    std::map<std::string, std::string> literals;     // section -> raw body
+};
+
+inline void collectMimeParts(const std::string& raw, const std::string& prefix, ParsedMime& out, int depth = 0) {
+    if (depth > 20) return;
+    auto [head, body] = splitMessage(raw);
+    auto headers = parseHeaders(head);
+    auto type = header(headers, "content-type");
+    auto media = lower(trim(type.substr(0, type.find(';'))));
+    if (starts(media, "multipart/")) {
+        auto boundary = mimeParameter(type, "boundary");
+        if (boundary.empty()) return;
+        auto emit = [&](std::size_t from, std::size_t to, int index) {
+            auto section = prefix.empty() ? std::to_string(index) : prefix + "." + std::to_string(index);
+            collectMimeParts(body.substr(from, to - from), section, out, depth + 1);
+        };
+        std::size_t pos = 0, partStart = std::string::npos;
+        int index = 0;
+        while (pos < body.size()) {
+            auto lineStart = pos;
+            auto lineEnd = body.find('\n', pos);
+            if (lineEnd == std::string::npos) lineEnd = body.size();
+            auto marker = body.substr(pos, lineEnd - pos);
+            pos = std::min(body.size(), lineEnd + 1);
+            if (!marker.empty() && marker.back() == '\r') marker.pop_back();
+            while (!marker.empty() && (marker.back() == ' ' || marker.back() == '\t')) marker.pop_back();
+            if (marker == "--" + boundary || marker == "--" + boundary + "--") {
+                if (partStart != std::string::npos) {
+                    auto partEnd = lineStart;
+                    // The CRLF before a boundary belongs to the delimiter, not the binary part.
+                    if (partEnd > partStart && body[partEnd - 1] == '\n') --partEnd;
+                    if (partEnd > partStart && body[partEnd - 1] == '\r') --partEnd;
+                    emit(partStart, partEnd, ++index);
+                }
+                if (marker == "--" + boundary + "--") { partStart = std::string::npos; break; }
+                partStart = pos;
+            }
+        }
+        if (partStart != std::string::npos && partStart < body.size()) emit(partStart, body.size(), ++index);
+        return;
+    }
+    MimePart part;
+    part.section = prefix.empty() ? "1" : prefix;
+    part.mediaType = media.empty() ? "text/plain" : media;
+    auto disposition = header(headers, "content-disposition");
+    part.disposition = lower(trim(disposition.substr(0, disposition.find(';'))));
+    part.filename = decodeHeader(mimeParameter(disposition, "filename"));
+    if (part.filename.empty()) part.filename = decodeHeader(mimeParameter(type, "name"));
+    auto contentId = trim(header(headers, "content-id"));
+    if (contentId.size() >= 2 && contentId.front() == '<' && contentId.back() == '>')
+        contentId = contentId.substr(1, contentId.size() - 2);
+    part.contentId = contentId;
+    part.location = trim(header(headers, "content-location"));
+    part.charset = lower(trim(mimeParameter(type, "charset")));
+    part.encoding = lower(trim(header(headers, "content-transfer-encoding")));
+    if (part.encoding.empty()) part.encoding = "7bit";
+    part.size = body.size();
+    classifyMimePart(part);
+    out.literals[part.section] = body;
+    out.parts.push_back(std::move(part));
+}
+
+inline ParsedMime parseMimeTree(const std::string& raw) {
+    ParsedMime result;
+    result.header = splitMessage(raw).first;
+    collectMimeParts(raw, "", result);
+    return result;
 }
 }

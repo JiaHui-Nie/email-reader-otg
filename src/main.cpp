@@ -15,10 +15,18 @@ inline Json itemJson(const MailItem& item) {
             {"sender", item.sender}, {"to", item.to}, {"date", item.date},
             {"seen", item.seen}, {"size", item.size}};
 }
+inline Json capabilitiesJson(const Config& c) {
+    const auto& backend = mailBackend(c);
+    return {{"protocol", backend.protocol()}, {"search", backend.supportsSearch()},
+            {"folders", backend.supportsFolders()}, {"seen", backend.supportsSeenState()},
+            {"push", backend.supportsPush()}};
+}
 inline Json accountJson(const Config& c) {
     return {{"section", c.section}, {"name", c.name}, {"account", c.username},
             {"password_set", !c.password.empty()},
-            {"mailbox", c.mailbox}, {"server", c.server}, {"port", c.imapPort},
+            {"protocol", c.protocol}, {"capabilities", capabilitiesJson(c)},
+            {"mailbox", c.protocol == "pop3" ? std::string("INBOX") : c.mailbox},
+            {"server", c.server}, {"port", c.imapPort},
             {"security", c.security}, {"proxy", c.proxy},
             {"refresh_interval", c.refreshSeconds},
             {"max_message_mb", c.maxMessageMb}, {"max_attachment_mb", c.maxAttachmentMb}, {"timeout", c.timeoutSeconds},
@@ -70,7 +78,7 @@ struct MailboxCache {
 };
 
 inline bool sameAccountConfig(const Config& a, const Config& b) {
-    return a.section == b.section && a.name == b.name && a.server == b.server && a.username == b.username &&
+    return a.section == b.section && a.name == b.name && a.protocol == b.protocol && a.server == b.server && a.username == b.username &&
            a.password == b.password && a.proxy == b.proxy && a.security == b.security && a.mailbox == b.mailbox &&
            a.imapPort == b.imapPort && a.refreshSeconds == b.refreshSeconds &&
            a.maxMessageMb == b.maxMessageMb && a.timeoutSeconds == b.timeoutSeconds &&
@@ -238,6 +246,7 @@ struct AccountState {
         std::vector<std::uint64_t> found;
         std::string failure;
         try {
+            if (!mailBackend(cfg).supportsSearch()) throw UnsupportedOperation("Search is not supported for POP3 accounts");
             found = mailBackend(cfg).searchIds(cfg, query);
         } catch (const std::exception& e) {
             failure = redact(e.what());
@@ -257,6 +266,8 @@ struct AccountState {
     bool setSeen(const std::string& mailbox, std::uint64_t uid, bool seen) {
         auto cfg = scopedConfig(mailbox);
         if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
+        if (!mailBackend(cfg).supportsSeenState())
+            throw UnsupportedOperation("Read state is not supported for POP3 accounts");
         auto cache = cacheFor(mailbox);
         // Serialize with refreshes so an in-flight refresh cannot write back the old flag.
         std::lock_guard<std::mutex> serialize(cache->refreshMutex);
@@ -342,9 +353,9 @@ struct AccountState {
             std::lock_guard<std::mutex> lock(configMutex);
             config = next;
         }
-        bool connectionChanged = old.server != next.server || old.imapPort != next.imapPort ||
-            old.username != next.username || old.password != next.password || old.security != next.security ||
-            old.proxy != next.proxy || old.mailbox != next.mailbox;
+        bool connectionChanged = old.protocol != next.protocol || old.server != next.server ||
+            old.imapPort != next.imapPort || old.username != next.username || old.password != next.password ||
+            old.security != next.security || old.proxy != next.proxy || old.mailbox != next.mailbox;
         if (connectionChanged) {
             {
                 std::lock_guard<std::mutex> lock(cachesMutex);
@@ -465,6 +476,8 @@ public:
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
         auto target = mailbox.empty() ? cfg.mailbox : mailbox;
+        if (cfg.protocol == "pop3") target = "INBOX";
+        const auto& backend = mailBackend(cfg);
         if (cfg.ready()) state->performRefresh(target, false);
         auto cache = state->cacheFor(target);
         std::vector<std::uint64_t> ids;
@@ -483,14 +496,19 @@ public:
             lastSuccess = cache->lastSuccess;
             error = searchError.empty() ? cache->error : searchError;
         }
-        // ids is sorted newest first. With before_uid, the page starts at the
-        // first UID strictly older than the cursor.
+        // ids is ordered newest first. With before_uid, the page starts right
+        // after the cursor; IMAP UIDs grow with arrival so a vanished cursor
+        // falls back to numeric order, while POP3 ids are UIDL hashes.
         std::size_t start = 0;
         if (beforeUid) {
-            auto found = std::lower_bound(ids.begin(), ids.end(), beforeUid,
-                [](std::uint64_t uid, std::uint64_t value) { return uid > value; });
-            start = static_cast<std::size_t>(found - ids.begin());
-            if (start < ids.size() && ids[start] == beforeUid) ++start;
+            auto found = std::find(ids.begin(), ids.end(), beforeUid);
+            if (found != ids.end()) {
+                start = static_cast<std::size_t>(found - ids.begin()) + 1;
+            } else if (std::is_sorted(ids.begin(), ids.end(), std::greater<std::uint64_t>())) {
+                auto lower = std::lower_bound(ids.begin(), ids.end(), beforeUid,
+                    [](std::uint64_t uid, std::uint64_t value) { return uid > value; });
+                start = static_cast<std::size_t>(lower - ids.begin());
+            }
         }
         auto pageLimit = limit ? limit : kPageSize;
         auto count = std::min(pageLimit, ids.size() - start);
@@ -507,6 +525,7 @@ public:
         }
         return {{"configured", configured}, {"account", cfg.username},
                 {"section", cfg.section}, {"mailbox", target}, {"query", query},
+                {"protocol", backend.protocol()}, {"capabilities", capabilitiesJson(cfg)},
                 {"refresh_interval", cfg.refreshSeconds},
                 {"refreshing", refreshing}, {"last_success", lastSuccess}, {"error", error},
                 {"total", ids.size()}, {"has_more", hasMore},
@@ -521,7 +540,7 @@ public:
         for (const auto& state : states) {
             auto cfg = state->configSnapshot();
             if (!cfg.ready()) continue;
-            auto target = cfg.mailbox;
+            auto target = cfg.protocol == "pop3" ? std::string("INBOX") : cfg.mailbox;
             auto cache = state->cacheFor(target);
             std::vector<std::uint64_t> ids;
             std::string error, lastSuccess;
@@ -777,16 +796,7 @@ inline bool remoteHostValid(int port, const std::string& host) {
 }
 
 inline bool validAccountSection(const std::string& section) {
-    auto low = lower(section);
-    if (low == "imap") return true;
-    if (low.size() < 6 || low.compare(0, 4, "imap") != 0) return false;
-    char separator = low[4];
-    if (separator != '.' && separator != '_' && separator != '-') return false;
-    for (std::size_t i = 5; i < section.size(); ++i) {
-        auto c = static_cast<unsigned char>(section[i]);
-        if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
-    }
-    return true;
+    return accountSectionName(lower(section));
 }
 
 inline bool jsonScalarText(const Json& value, std::string& out) {
@@ -929,7 +939,8 @@ int run(const std::vector<fs::path>& arguments) {
                 auto section = trim(item["section"].get<std::string>());
                 if (!validAccountSection(section)) { fail("Invalid account section: " + section, 400); return; }
                 if (!seen.insert(lower(section)).second) { fail("Duplicate account section: " + section, 400); return; }
-                bool ok = addField(section, item, "server", "server", false);
+                bool ok = addField(section, item, "protocol", "protocol", false);
+                ok = ok && addField(section, item, "server", "server", false);
                 ok = ok && addField(section, item, "port", "port", false);
                 if (item.contains("account")) ok = ok && addField(section, item, "account", "username", false);
                 else ok = ok && addField(section, item, "username", "username", false);
@@ -1125,6 +1136,9 @@ int run(const std::vector<fs::path>& arguments) {
             if (!service.has(section)) { respond(response, {{"error", "Unknown account section"}}, 404); return; }
             try {
                 respond(response, service.setSeen(section, request.get_param_value("mailbox"), uid, body["seen"].get<bool>()));
+            } catch (const UnsupportedOperation& e) {
+                respond(response, {{"error", service.redact(e.what())}}, 400);
+                return;
             } catch (const std::exception& e) {
                 auto error = service.redact(e.what());
                 if (error == kAccountNotConfigured) { respond(response, {{"error", error}}, 503); return; }
@@ -1164,7 +1178,7 @@ int run(const std::vector<fs::path>& arguments) {
     log("INFO", "Configured accounts: " + std::to_string(config.accounts.size()) +
         "; minimum refresh interval: " + (config.accounts.empty() ? "30" : std::to_string(config.accounts.front().refreshSeconds)) +
         " s; press Ctrl+C to stop.");
-    if (!config.anyReady()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password in the settings view or config.ini.");
+    if (!config.anyReady()) log("INFO", "Mailbox not configured. Fill in the account server, username and password in the settings view or config.ini.");
     service.start();
     if (config.openBrowser && !noBrowser && !openBrowser("http://localhost:" + std::to_string(config.httpPort)))
         log("INFO", "Open the server address in your browser to read mail.");

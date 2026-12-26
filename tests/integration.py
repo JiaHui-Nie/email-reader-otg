@@ -432,6 +432,108 @@ class ImapServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+
+class Pop3State:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.messages = []            # [(uidl, raw bytes)] in POP3 delivery order (seq = index + 1)
+        self.commands = []
+        self.logins = 0
+        self.uidl = True
+        self.top = True
+        self.reject_password = False
+
+
+def dot_stuff(raw):
+    lines = raw.split(b'\r\n')
+    return b'\r\n'.join((b'.' + line) if line.startswith(b'.') else line for line in lines)
+
+
+class MockPop3(socketserver.StreamRequestHandler):
+    """Minimal RFC 1939 server: USER/PASS, CAPA, LIST, UIDL, TOP, RETR, QUIT."""
+
+    def handle(self):
+        state = self.server.state
+        self.request.settimeout(60)
+
+        def send(data):
+            self.wfile.write(data if isinstance(data, bytes) else data.encode('utf-8'))
+            self.wfile.flush()
+
+        send(b'+OK local integration-test POP3\r\n')
+        authed = False
+        try:
+            while True:
+                raw = self.rfile.readline(65536)
+                if not raw:
+                    break
+                line = raw.decode('utf-8', 'replace').rstrip('\r\n')
+                with state.lock:
+                    state.commands.append(line)
+                    messages = list(state.messages)
+                    uidl_supported, top_supported, reject = state.uidl, state.top, state.reject_password
+                parts = line.split(' ')
+                cmd = parts[0].upper()
+                if cmd == 'CAPA':
+                    caps = ['USER']
+                    if top_supported:
+                        caps.append('TOP')
+                    if uidl_supported:
+                        caps.append('UIDL')
+                    send('+OK\r\n' + '\r\n'.join(caps) + '\r\n.\r\n')
+                elif cmd == 'USER':
+                    send('+OK\r\n')
+                elif cmd == 'PASS':
+                    if reject:
+                        send('-ERR bad credentials\r\n')
+                        continue
+                    authed = True
+                    with state.lock:
+                        state.logins += 1
+                    send('+OK\r\n')
+                elif cmd == 'QUIT':
+                    send('+OK bye\r\n')
+                    break
+                elif cmd == 'NOOP':
+                    send('+OK\r\n')
+                elif not authed:
+                    send('-ERR not authenticated\r\n')
+                elif cmd == 'LIST' and len(parts) == 1:
+                    send('+OK\r\n' + ''.join('%d %d\r\n' % (index + 1, len(item[1])) for index, item in enumerate(messages)) + '.\r\n')
+                elif cmd == 'UIDL' and len(parts) == 1:
+                    if not uidl_supported:
+                        send('-ERR UIDL not supported\r\n')
+                        continue
+                    send('+OK\r\n' + ''.join('%d %s\r\n' % (index + 1, item[0]) for index, item in enumerate(messages)) + '.\r\n')
+                elif cmd == 'TOP' and len(parts) >= 3:
+                    if not top_supported:
+                        send('-ERR TOP not supported\r\n')
+                        continue
+                    index = int(parts[1])
+                    if not 0 < index <= len(messages):
+                        send('-ERR no such message\r\n')
+                        continue
+                    head = messages[index - 1][1].split(b'\r\n\r\n', 1)[0]
+                    send(b'+OK\r\n' + dot_stuff(head) + b'\r\n.\r\n')
+                elif cmd == 'RETR' and len(parts) == 2:
+                    index = int(parts[1])
+                    if not 0 < index <= len(messages):
+                        send('-ERR no such message\r\n')
+                        continue
+                    body = messages[index - 1][1]
+                    termination = b'.\r\n' if body.endswith(b'\r\n') else b'\r\n.\r\n'
+                    send(b'+OK\r\n' + dot_stuff(body) + termination)
+                else:
+                    send('-ERR unsupported command\r\n')
+        except (OSError, ValueError):
+            pass
+
+
+class Pop3Server(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 class ProxyHandler(socketserver.StreamRequestHandler):
     def handle(self):
         request_line = self.rfile.readline(8192)
@@ -515,7 +617,7 @@ def http_section(port, **overrides):
 
 def account_section(name, port, **overrides):
     values = {
-        'server': '127.0.0.1', 'port': str(port), 'username': 'reader@example.test',
+        'protocol': 'imap', 'server': '127.0.0.1', 'port': str(port), 'username': 'reader@example.test',
         'password': TEST_PASSWORD, 'security': 'none', 'proxy': '', 'mailbox': 'INBOX',
         'refresh_interval': '1', 'max_message_mb': '1', 'max_attachment_mb': '50',
         'timeout': '5', 'load_remote_images': 'false', 'high_fidelity': 'false', 'idle': 'false',
@@ -1200,7 +1302,7 @@ def run(executable):
         rewritten = repair_config.read_text(encoding='utf-8')
         assert not rewritten.startswith('\ufeff') and rewritten.startswith('; Save this file as UTF-8')
         for expected in ('[http]', '[imap]', 'port = %d' % repair_port, 'port = %d' % imap.server_address[1],
-                         'allow_remote = false', 'bind = 0.0.0.0', 'open_browser = false',
+                         'protocol = imap', 'allow_remote = false', 'bind = 0.0.0.0', 'open_browser = false',
                          'security = none', 'mailbox = INBOX', 'refresh_interval = 30',
                          'max_message_mb = 20', 'max_attachment_mb = 50', 'timeout = 30',
                          'load_remote_images = false', 'high_fidelity = true', 'idle = false'):
@@ -1414,7 +1516,8 @@ def run(executable):
             accounts = []
             for acc in settings_obj['accounts']:
                 accounts.append({
-                    'section': acc['section'], 'server': acc['server'], 'port': str(acc['port']),
+                    'section': acc['section'], 'protocol': acc.get('protocol', 'imap'),
+                    'server': acc['server'], 'port': str(acc['port']),
                     'account': acc['account'], 'security': acc['security'], 'proxy': acc['proxy'],
                     'mailbox': acc['mailbox'], 'refresh_interval': str(acc['refresh_interval']),
                     'max_message_mb': str(acc['max_message_mb']),
@@ -1454,7 +1557,7 @@ def run(executable):
                 payload['accounts'][0]['refresh_interval'] = '2'
                 payload['accounts'][0]['load_remote_images'] = 'true'
                 payload['accounts'].append({
-                    'section': 'imap.Work', 'server': '127.0.0.1', 'port': str(imap.server_address[1]),
+                    'section': 'imap.Work', 'protocol': 'imap', 'server': '127.0.0.1', 'port': str(imap.server_address[1]),
                     'account': 'reader@example.test', 'password': TEST_PASSWORD, 'security': 'none',
                     'proxy': '', 'mailbox': 'INBOX', 'refresh_interval': '1',
                     'max_message_mb': '1', 'max_attachment_mb': '50', 'timeout': '5',
@@ -1741,7 +1844,282 @@ def run(executable):
         assert 'refresh_interval is invalid; using default 30' in log_path.read_text(encoding='utf-8', errors='replace')
         print('PASS: invalid refresh_interval in config.ini is repaired to its default instead of refusing to start')
         imap.shutdown()
+    run_pop3(executable)
     print('ALL INTEGRATION CHECKS PASSED')
+
+
+def pop3_message(subject, body, sender='Pop3 Sender <pop3@example.test>', date='Sat, 12 Dec 2026 10:00:00 +0800'):
+    return (('From: %s\r\nTo: reader@example.test\r\nSubject: %s\r\nDate: %s\r\n'
+             'Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n%s\r\n')
+            % (sender, subject, date, body)).encode('utf-8')
+
+
+def pop3_settings_account(protocol='pop3', port=0):
+    return {'section': 'imap', 'protocol': protocol, 'server': '127.0.0.1', 'port': str(port),
+            'account': 'reader@example.test', 'security': 'none', 'proxy': '', 'mailbox': 'Archive',
+            'refresh_interval': '1', 'max_message_mb': '1', 'max_attachment_mb': '50', 'timeout': '5',
+            'load_remote_images': 'false', 'high_fidelity': 'false', 'idle': 'false'}
+
+
+def run_pop3(executable):
+    """POP3 backend: a single INBOX, UIDL-hash ids, TOP headers, local MIME parsing and
+    capability degradation (no search, folders, read-state writeback or push)."""
+    state = Pop3State()
+    with Pop3Server(('127.0.0.1', 0), MockPop3) as pop3, tempfile.TemporaryDirectory(prefix='email-pop3-') as temp:
+        pop3.state = state
+        thread = threading.Thread(target=pop3.serve_forever, daemon=True)
+        thread.start()
+        pop3_port = pop3.server_address[1]
+        temp = Path(temp)
+        log_path = temp / 'pop3.log'
+        http_port = unused_port()
+        config = temp / 'pop3.ini'
+        # A non-INBOX mailbox value is ignored by POP3: the maildrop is always INBOX.
+        config.write_text(account_section('imap', pop3_port, protocol='pop3', mailbox='Archive') + '\n' +
+                          http_section(http_port), encoding='utf-8-sig')
+
+        def reset_messages():
+            with state.lock:
+                state.uidl = True
+                state.top = True
+                state.reject_password = False
+                state.commands.clear()
+                state.logins = 0
+                state.messages = [
+                    ('uid-alpha', sample_message()),
+                    ('uid-beta', pop3_message('dot line mail', 'first line\r\n.leading dot line\r\nlast line')),
+                    ('uid-gamma', pop3_message('第三封最新邮件', '最新邮件正文')),
+                ]
+
+        reset_messages()
+        with log_path.open('wb') as output:
+            process = launch(executable, config, temp, output)
+            try:
+                def ready():
+                    code, data = request(http_port, '/api/messages?limit=2')
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 3 else None
+                first = until(ready, 'initial POP3 refresh')
+                assert first['protocol'] == 'pop3' and first['section'] == 'imap', first
+                assert first['mailbox'] == 'INBOX', first
+                expected_caps = {'protocol': 'pop3', 'search': False, 'folders': False, 'seen': False, 'push': False}
+                assert first['capabilities'] == expected_caps, first['capabilities']
+                info = first['accounts'][0]
+                assert info['protocol'] == 'pop3' and info['capabilities'] == expected_caps, info
+                assert info['mailbox'] == 'INBOX' and info['idle'] is False and info['port'] == pop3_port, info
+                assert 'password' not in info
+                assert first['has_more'] is True and len(first['messages']) == 2, first
+                assert [m['subject'] for m in first['messages']] == ['第三封最新邮件', 'dot line mail'], first['messages']
+                assert all(m['seen'] is False for m in first['messages']), first['messages']
+                uid3, uid2 = first['messages'][0]['uid'], first['messages'][1]['uid']
+                assert uid3.isdigit() and 0 < int(uid3) <= 0xffffffff and uid3 != uid2, (uid3, uid2)
+                code, second = request(http_port, '/api/messages?before_uid=' + uid2)
+                assert code == 200 and second['has_more'] is False and second['total'] == 3, second
+                assert [m['subject'] for m in second['messages']] == ['中文测试：欢迎使用本地邮箱'], second
+                uid1 = second['messages'][0]['uid']
+                assert uid1.isdigit() and 0 < int(uid1) <= 0xffffffff and len({uid1, uid2, uid3}) == 3, (uid1, uid2, uid3)
+                code, whole = request(http_port)
+                assert [m['uid'] for m in whole['messages']] == [uid3, uid2, uid1], whole
+                with state.lock:
+                    commands = [cmd.upper() for cmd in state.commands]
+                assert any(cmd == 'UIDL' for cmd in commands) and any(cmd.startswith('TOP ') for cmd in commands), commands
+                assert not any(cmd.startswith('DELE') or cmd.startswith('STORE') for cmd in commands), commands
+                print('PASS: POP3 lists newest-first with UIDL-hash ids, TOP headers and before_uid paging')
+
+                code, message = request(http_port, '/api/message/' + uid1)
+                assert code == 200, message
+                assert message['subject'] == '中文测试：欢迎使用本地邮箱' and message['from'].startswith('示例发件人'), message
+                assert '你好，这是纯文本正文。' in message['text'] and '这是网页正文' in message['html'], message
+                assert len(message['attachments']) == 1, message
+                attachment = message['attachments'][0]
+                assert attachment['filename'] == 'example.txt' and attachment['part'] == '2', attachment
+                assert attachment['content_type'] == 'application/octet-stream' and attachment['size'] > 0, attachment
+                assert [item['content_id'] for item in message['images']] == ['preview@email.test', '', 'binary@email.test'], message['images']
+                assert message['images'][1]['location'] == 'images/logo.png', message['images']
+                for image in message['images']:
+                    assert image['data_url'].startswith('data:image/png;base64,'), image
+                    assert base64.b64decode(image['data_url'].split(',', 1)[1], validate=True) == PNG_BYTES
+                print('PASS: POP3 RETR message is parsed locally into text/html, inline images and attachments')
+
+                with OPENER.open('http://127.0.0.1:%d/api/attachment/%s/2' % (http_port, uid1), timeout=12) as response:
+                    attachment_body = response.read()
+                    disposition = response.headers.get('Content-Disposition', '')
+                    assert response.status == 200 and attachment_body == b'not downloaded by the browser', attachment_body
+                    assert 'filename="example.txt"' in disposition and "filename*=UTF-8''example.txt" in disposition, disposition
+                    assert response.headers.get('Content-Type', '').startswith('application/octet-stream'), response.headers
+                assert request(http_port, '/api/attachment/%s/1' % uid1)[0] == 502
+                print('PASS: POP3 attachment download returns the decoded part with Content-Disposition')
+
+                with OPENER.open('http://127.0.0.1:%d/api/raw/%s' % (http_port, uid2), timeout=12) as response:
+                    raw_download = response.read()
+                    disposition = response.headers.get('Content-Disposition', '')
+                    assert response.status == 200 and response.headers.get('Content-Type', '').startswith('message/rfc822')
+                    expected_raw = state.messages[1][1]
+                    assert raw_download.rstrip(b'\r\n') == expected_raw.rstrip(b'\r\n'), (len(raw_download), len(expected_raw))
+                    assert b'first line\r\n.leading dot line\r\nlast line' in raw_download, raw_download
+                    assert 'filename="dot line mail.eml"' in disposition and "filename*=UTF-8''dot%20line%20mail.eml" in disposition, disposition
+                with OPENER.open('http://127.0.0.1:%d/api/raw/%s' % (http_port, uid1), timeout=12) as response:
+                    raw_sample = response.read()
+                    assert raw_sample.rstrip(b'\r\n') == state.messages[0][1].rstrip(b'\r\n')
+                    assert "filename*=UTF-8''" + urllib.parse.quote('中文测试：欢迎使用本地邮箱.eml', safe='') in response.headers.get('Content-Disposition', '')
+                message = request(http_port, '/api/message/' + uid2)[1]
+                assert message['subject'] == 'dot line mail' and '.leading dot line' in message['text'], message
+                print('PASS: POP3 raw .eml download and dot-unstuffing of TOP/RETR bodies')
+
+                code, folders = request(http_port, '/api/folders')
+                assert code == 200 and folders['delimiter'] == '' and folders['folders'] == [{'name': 'INBOX', 'attributes': ''}], folders
+                code, found = request(http_port, '/api/messages?q=dot')
+                assert code == 200 and found['messages'] == [] and found['total'] == 0, found
+                assert found['error'] == 'Search is not supported for POP3 accounts', found
+                code, rejected = request(http_port, '/api/message/%s/seen' % uid3, 'POST',
+                                         {'Content-Type': 'application/json'}, json.dumps({'seen': True}))
+                assert code == 400 and rejected['error'] == 'Read state is not supported for POP3 accounts', (code, rejected)
+                code, notifications = request(http_port, '/api/notifications')
+                assert code == 200, notifications
+                notify = notifications['accounts'][0]
+                assert notify['section'] == 'imap' and notify['mailbox'] == 'INBOX' and notify['total'] == 3, notify
+                assert [m['uid'] for m in notify['messages']] == [uid3, uid2, uid1] and all(m['seen'] is False for m in notify['messages']), notify
+                assert request(http_port, '/api/refresh', 'POST')[0] == 202
+                assert request(http_port, '/api/message/4294967295')[0] == 502
+                print('PASS: POP3 exposes one INBOX, refuses search/read-state changes and still supports polling notifications')
+
+                # Switching protocol in the settings view rewrites `protocol` in place and hot-applies.
+                payload = {'accounts': [pop3_settings_account('imap', pop3_port)]}
+                code, saved = request(http_port, '/api/settings', 'POST', {'Content-Type': 'application/json'}, json.dumps(payload))
+                assert code == 200 and saved['ok'] is True, saved
+                assert saved['settings']['accounts'][0]['protocol'] == 'imap', saved['settings']['accounts'][0]
+                assert saved['settings']['accounts'][0]['capabilities']['search'] is True, saved['settings']['accounts'][0]
+                saved_text = config.read_text(encoding='utf-8-sig')
+                assert '[imap]' in saved_text and 'protocol = imap' in saved_text and 'protocol = pop3' not in saved_text, saved_text
+                assert 'mailbox = Archive' in saved_text and saved_text.count('[imap]') == 1, saved_text
+                def imap_mode():
+                    code, data = request(http_port)
+                    return data if code == 200 and data.get('protocol') == 'imap' else None
+                switched = until(imap_mode, 'protocol switched to IMAP')
+                assert switched['capabilities']['search'] is True and switched['capabilities']['folders'] is True, switched
+                assert 'idle' in switched['accounts'][0]
+
+                payload = {'accounts': [pop3_settings_account('pop3', pop3_port)]}
+                code, saved = request(http_port, '/api/settings', 'POST', {'Content-Type': 'application/json'}, json.dumps(payload))
+                assert code == 200 and saved['ok'] is True and saved['settings']['accounts'][0]['protocol'] == 'pop3', saved
+                saved_text = config.read_text(encoding='utf-8-sig')
+                assert 'protocol = pop3' in saved_text and 'protocol = imap' not in saved_text, saved_text
+                def pop3_mode():
+                    code, data = request(http_port)
+                    return data if code == 200 and data.get('protocol') == 'pop3' and data.get('last_success') and data.get('total') == 3 else None
+                back = until(pop3_mode, 'protocol switched back to POP3')
+                assert back['capabilities'] == expected_caps and [m['uid'] for m in back['messages']] == [uid3, uid2, uid1], back
+                bad = {'accounts': [pop3_settings_account('smtp', pop3_port)]}
+                code, error = request(http_port, '/api/settings', 'POST', {'Content-Type': 'application/json'}, json.dumps(bad))
+                assert code == 400 and 'protocol must be imap or pop3' in error['error'], (code, error)
+                assert 'protocol = pop3' in config.read_text(encoding='utf-8-sig')
+                print('PASS: protocol setting switches between IMAP and POP3, hot-applies and rejects invalid values')
+            finally:
+                stop(process)
+
+        # Servers without UIDL and TOP: ids fall back to message numbers and headers come from RETR.
+        reset_messages()
+        with state.lock:
+            state.uidl = False
+            state.top = False
+        http_port2 = unused_port()
+        config2 = temp / 'pop3-fallback.ini'
+        config2.write_text(account_section('imap', pop3_port, protocol='pop3') + '\n' + http_section(http_port2), encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, config2, temp, output)
+            try:
+                def fallback_ready():
+                    code, data = request(http_port2)
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 3 else None
+                data = until(fallback_ready, 'POP3 refresh without UIDL/TOP')
+                assert [m['uid'] for m in data['messages']] == ['3', '2', '1'], data['messages']
+                assert [m['subject'] for m in data['messages']] == ['第三封最新邮件', 'dot line mail', '中文测试：欢迎使用本地邮箱'], data['messages']
+                code, body = request(http_port2, '/api/message/2')
+                assert code == 200 and '.leading dot line' in body['text'], body
+                code, body = request(http_port2, '/api/message/1')
+                assert code == 200 and '你好，这是纯文本正文。' in body['text'] and len(body['attachments']) == 1, body
+                with OPENER.open('http://127.0.0.1:%d/api/attachment/1/2' % http_port2, timeout=12) as response:
+                    assert response.read() == b'not downloaded by the browser'
+                with state.lock:
+                    commands = [cmd.upper() for cmd in state.commands]
+                # The client tries UIDL/TOP, gets -ERR and falls back to message numbers and RETR.
+                assert any(cmd.startswith('TOP ') for cmd in commands) and any(cmd.startswith('RETR ') for cmd in commands), commands
+                assert any(cmd.startswith('UIDL') for cmd in commands), commands
+                print('PASS: POP3 without UIDL/TOP falls back to message-number ids and RETR headers')
+            finally:
+                stop(process)
+
+        # Failed logins surface a clear message instead of an empty mailbox.
+        with state.lock:
+            state.reject_password = True
+            state.commands.clear()
+        http_port3 = unused_port()
+        config3 = temp / 'pop3-login.ini'
+        config3.write_text(account_section('imap', pop3_port, protocol='pop3') + '\n' + http_section(http_port3), encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, config3, temp, output)
+            try:
+                def login_failed():
+                    code, data = request(http_port3)
+                    return data if code == 200 and 'POP3 login failed' in str(data.get('error', '')) else None
+                failure = until(login_failed, 'POP3 login failure reported')
+                assert failure['protocol'] == 'pop3' and failure['messages'] == [], failure
+                print('PASS: POP3 login failure is reported with an actionable message')
+            finally:
+                stop(process)
+
+        # [pop3] and [pop3.Name] sections infer the protocol, normalize on startup
+        # and show the named account like [imap.Name].
+        reset_messages()
+        http_port4 = unused_port()
+        config4 = temp / 'pop3-sections.ini'
+        section_text = (
+            '[pop3]\nserver = 127.0.0.1\nport = %d\nusername = reader@example.test\npassword = %s\n'
+            'security = none\nrefresh_interval = 1\nmax_message_mb = 1\ntimeout = 5\n\n'
+            '[pop3.Work]\nserver = 127.0.0.1\nport = %d\nusername = reader@example.test\npassword = %s\n'
+            'security = none\nrefresh_interval = 1\nmax_message_mb = 1\ntimeout = 5\n'
+        ) % (pop3_port, TEST_PASSWORD, pop3_port, TEST_PASSWORD)
+        config4.write_text(section_text + '\n' + http_section(http_port4), encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, config4, temp, output)
+            try:
+                def sections_ready():
+                    code, data = request(http_port4, '/api/messages?section=pop3.Work')
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 3 else None
+                work = until(sections_ready, '[pop3.Work] account refresh')
+                assert work['protocol'] == 'pop3' and work['section'] == 'pop3.Work', work
+                work_info = next(a for a in work['accounts'] if a['section'] == 'pop3.Work')
+                assert work_info['name'] == 'Work' and work_info['protocol'] == 'pop3' and work_info['port'] == pop3_port, work_info
+                default_info = next(a for a in work['accounts'] if a['section'] == 'pop3')
+                assert default_info['name'] == '' and default_info['protocol'] == 'pop3', default_info
+                code, defaults = request(http_port4)
+                assert code == 200 and defaults['section'] == 'pop3' and defaults['protocol'] == 'pop3', defaults
+                normalized = config4.read_text(encoding='utf-8')
+                assert normalized.count('protocol = pop3') == 2 and 'protocol = imap' not in normalized, normalized
+                assert 'mailbox = INBOX' in normalized and 'idle = false' in normalized, normalized
+                print('PASS: [pop3]/[pop3.Name] sections infer POP3, normalize protocol into config and keep account names')
+            finally:
+                stop(process)
+
+        # Invalid protocol values fall back to the section default during startup repair.
+        http_port5 = unused_port()
+        config5 = temp / 'pop3-invalid.ini'
+        config5.write_text(account_section('imap', pop3_port, protocol='smtp', server='', username='', password='') + '\n' +
+                           http_section(http_port5), encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, config5, temp, output)
+            try:
+                def invalid_ready():
+                    code, data = request(http_port5, '/api/settings')
+                    return data if code == 200 else None
+                settings_obj = until(invalid_ready, 'invalid protocol repaired at startup')
+                assert settings_obj['accounts'][0]['protocol'] == 'imap', settings_obj['accounts'][0]
+            finally:
+                stop(process)
+        repaired = config5.read_text(encoding='utf-8')
+        assert 'protocol = imap' in repaired and 'protocol = smtp' not in repaired, repaired
+        assert 'protocol is invalid; using default imap' in log_path.read_text(encoding='utf-8', errors='replace')
+        print('PASS: invalid protocol value falls back to the section default and is rewritten')
+        pop3.shutdown()
 
 
 if __name__ == '__main__':

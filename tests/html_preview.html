@@ -956,10 +956,14 @@ appFrame.addEventListener('load', async () => {
     check(notices.length === 3 && notices[1].options.tag === 'email-reader-imap-104'
       && notices[2].options.tag === 'email-reader-imap-105',
       '多封新邮件逐封提示并按 UID 顺序通知');
+    await notifyReport('?add_section=imap&add_uid=99');
+    await app.pollNotifications();
+    check(notices.length === 4 && notices[3].options.tag === 'email-reader-imap-99',
+      '按是否已见过邮件 ID 判断新邮件，不要求 ID 递增（POP3 的 UIDL 哈希无序）');
     await notifyReport('?add_section=imap&add_uids=106,107,108,109,110,111');
     await app.pollNotifications();
-    check(notices.length === 8
-      && JSON.stringify(notices.slice(3).map(notice => notice.options.tag))
+    check(notices.length === 9
+      && JSON.stringify(notices.slice(4).map(notice => notice.options.tag))
         === JSON.stringify(['107', '108', '109', '110', '111'].map(uid => 'email-reader-imap-' + uid)),
       '单次响应最多提示 5 封最新邮件');
     searchInputEl.value = 'batch';
@@ -1172,6 +1176,52 @@ appFrame.addEventListener('load', async () => {
       '桌面宽度下设置弹窗保持 800px 双列表单与原有字号');
     cfg('settingsCancel').click();
     check(await waitFor(() => modal.hidden), '关闭桌面设置弹窗');
+    // POP3：设置里可切换协议（POP3 隐藏邮箱文件夹与实时推送、切换默认端口）；
+    // 保存后主界面仅保留收件箱、禁用搜索、隐藏已读操作与未读样式。
+    const unreadClasses = () => Array.from(layoutDoc.querySelectorAll('#list .mail')).map(button => button.dataset.uid + ':' + button.classList.contains('unread'));
+    const imapUnreadBefore = unreadClasses();
+    await fetch('/test-protocol?protocol=pop3');
+    app.openSettings();
+    check(await waitFor(() => !modal.hidden && cfg('cfgProtocol') && cfg('cfgProtocol').value === 'pop3'), 'POP3 账户打开设置显示协议选择');
+    check(cfg('cfgProtocol').value === 'pop3' && cfg('cfgPop3Note') && cfg('cfgPop3Note').textContent === app.t('pop3Note')
+      && !cfg('cfgMailbox') && !cfg('cfgIdle') && cfg('cfgPort').value === '995' && cfg('cfgPort').placeholder === '995'
+      && cfg('cfgServer').placeholder === 'pop3.example.com' && cfg('cfgServer').closest('.field').textContent.includes(app.t('pop3Server'))
+      && cfg('cfgProtocol').closest('.field').textContent.includes(app.t('protocol')),
+      'POP3 设置表单显示协议与 POP3 提示，隐藏邮箱文件夹和实时推送，使用 995 默认端口');
+    cfg('cfgProtocol').value = 'imap';
+    cfg('cfgProtocol').dispatchEvent(new app.Event('change', {bubbles: true}));
+    check(await waitFor(() => cfg('cfgMailbox') && cfg('cfgIdle') && !cfg('cfgPop3Note') && cfg('cfgPort').value === '993'),
+      '切换为 IMAP 后恢复邮箱文件夹与实时推送字段，默认端口随之变为 993');
+    cfg('cfgProtocol').value = 'pop3';
+    cfg('cfgProtocol').dispatchEvent(new app.Event('change', {bubbles: true}));
+    check(await waitFor(() => !cfg('cfgMailbox') && !cfg('cfgIdle') && cfg('cfgPop3Note') && cfg('cfgPort').value === '995'),
+      '切回 POP3 后再次隐藏文件夹与实时推送并恢复 995');
+    cfg('settingsSave').click();
+    check(await waitFor(() => modal.hidden), 'POP3 设置保存后关闭弹窗');
+    posted = await (await fetch('/test-settings')).json();
+    const pop3Saved = posted.posted[posted.posted.length - 1];
+    check(pop3Saved.accounts[0].protocol === 'pop3' && pop3Saved.accounts[0].idle === 'false' && pop3Saved.accounts[0].port === '995',
+      '保存请求提交 protocol = pop3、端口 995 与 idle = false');
+    const searchInputEl2 = layoutDoc.getElementById('searchInput');
+    check(await waitFor(() => searchInputEl2.disabled && searchInputEl2.placeholder === app.t('searchUnsupported')
+      && searchInputEl2.title === app.t('searchUnsupported'), 6000), 'POP3 账户禁用搜索框并提示不支持');
+    check(await waitFor(() => layoutDoc.querySelectorAll('.folders .nav-row').length === 1
+      && layoutDoc.querySelector('.folders .nav-row').textContent.includes(app.t('inbox')), 6000), 'POP3 账户侧栏仅保留收件箱');
+    check(await waitFor(() => layoutDoc.querySelectorAll('#list .mail').length === 2
+      && Array.from(layoutDoc.querySelectorAll('#list .mail')).every(button => !button.classList.contains('unread')), 6000),
+      'POP3 列表不显示未读加粗样式');
+    openMenuFor('102');
+    check(!mailMenu.hidden && toggleSeenItem.hidden && layoutDoc.getElementById('mailDownload').textContent === app.t('downloadEml'),
+      'POP3 邮件右键菜单隐藏标为已读/未读，保留下载原文');
+    app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+    check(mailMenu.hidden, 'POP3 右键菜单可按 Esc 关闭');
+    await fetch('/test-protocol?protocol=imap');
+    await app.poll();
+    await app.loadFolders();
+    check(await waitFor(() => !searchInputEl2.disabled && searchInputEl2.placeholder === app.t('searchPlaceholder')
+      && layoutDoc.querySelectorAll('.folders .nav-row').length > 1, 6000), '切回 IMAP 后搜索框与文件夹列表恢复');
+    check(await waitFor(() => JSON.stringify(unreadClasses()) === JSON.stringify(imapUnreadBefore), 6000),
+      '切回 IMAP 后未读加粗样式恢复');
     sidebar.style.transition = '';
     appFrame.hidden = true;
     appFrame.style.display = '';

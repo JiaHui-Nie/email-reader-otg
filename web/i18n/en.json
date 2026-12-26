@@ -140,5 +140,9 @@
   "notifyOff": "Off (default)",
   "notifyOn": "On",
   "notifyDenied": "Browser notification permission was not granted; keeping notifications off",
-  "notifyUnsupported": "Desktop notifications are unavailable here (open via localhost, 127.0.0.1 or HTTPS)"
+  "notifyUnsupported": "Desktop notifications are unavailable here (open via localhost, 127.0.0.1 or HTTPS)",
+  "protocol": "Protocol",
+  "pop3Server": "POP3 server",
+  "pop3Note": "POP3 reads the inbox only. Folders, mail search, read-state changes and push are unavailable; new mail arrives through periodic refresh.",
+  "searchUnsupported": "Search is not available for POP3 accounts"
 }
