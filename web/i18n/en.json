@@ -95,5 +95,13 @@
   "remoteImagesNo": "No (default, no requests to image servers)",
   "idle": "IMAP IDLE live push",
   "idleNo": "No (default)",
-  "idleYes": "Yes (requires server support)"
+  "idleYes": "Yes (requires server support)",
+  "searchPlaceholder": "Search subject, sender, body…",
+  "searchClear": "Clear search",
+  "searchResults": "Search “{q}” · {total} messages{extra}",
+  "findInMessage": "Find in message",
+  "findPrev": "Previous",
+  "findNext": "Next",
+  "findCount": "{index} / {total}",
+  "findNoMatch": "No matches"
 }

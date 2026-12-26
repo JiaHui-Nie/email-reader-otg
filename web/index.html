@@ -69,6 +69,19 @@
     h1 { font-size: 20px; margin: 0 0 4px; color: #1f4d86; }
     .sub { color: #718096; font-size: 13px; overflow-wrap: anywhere; }
     .header-info { flex: 1; }
+    .search-box { display: flex; align-items: center; gap: 4px; background: #f3f6fa; border: 1px solid #dfe6ef; border-radius: 8px; padding: 0 8px; flex: 0 1 320px; min-width: 200px; }
+    .search-box:focus-within { outline: 3px solid #82b7ff; outline-offset: 1px; }
+    .search-box input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 7px 2px; font-size: 13px; color: #243247; outline: none; }
+    .search-box input:focus-visible { outline: none; }
+    .search-box button { border: 0; background: transparent; color: #718096; font-size: 17px; line-height: 1; padding: 2px 4px; border-radius: 4px; }
+    .search-box button:hover { color: #243247; }
+    .find-bar { display: flex; align-items: center; gap: 6px; margin: 0 0 14px; font-size: 12px; color: #4a5b73; flex-wrap: wrap; }
+    .find-bar input { font-size: 12px; padding: 5px 8px; border: 1px solid #d5dde8; border-radius: 6px; width: 180px; color: #243247; }
+    .find-bar button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 4px 8px; font-size: 12px; }
+    .find-bar button:disabled { opacity: .5; cursor: default; }
+    .find-bar .find-status { color: #718096; min-width: 46px; }
+    mark.mail-find { background: #ffe27a; color: inherit; padding: 0; border-radius: 2px; }
+    mark.mail-find.current { background: #ff9f43; }
     #notice { padding: 13px 20px; margin: 16px 22px 0; border-radius: 7px; background: #fff3db; border: 1px solid #efcf96; font-size: 14px; overflow-wrap: anywhere; }
     #notice[hidden] { display: none; }
     main { display: grid; grid-template-columns: 340px minmax(0,1fr); margin: 18px 22px 22px; border: 1px solid #e0e6ee; border-radius: 10px; overflow: hidden; background: white; min-height: 73vh; }
@@ -137,7 +150,7 @@
     <div class="sidebar-bottom" id="sidebarBottom"></div>
   </nav>
   <div class="workspace">
-    <div class="content-header"><div class="header-info"><h1 id="folderTitle" data-i18n="inbox">收件箱</h1><div class="sub" id="accountStatus">正在连接本地服务…</div></div></div>
+    <div class="content-header"><div class="header-info"><h1 id="folderTitle" data-i18n="inbox">收件箱</h1><div class="sub" id="accountStatus">正在连接本地服务…</div></div><div class="search-box"><input id="searchInput" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="搜索主题、发件人、正文…" aria-label="搜索邮件"><button id="searchClear" type="button" data-i18n-title="searchClear" title="清除搜索" hidden>&times;</button></div></div>
     <div id="notice" role="status" hidden></div>
     <main>
       <aside><div class="list-title" id="count" data-i18n="inbox">收件箱</div><div id="list"><div class="empty" data-i18n="loading">正在加载…</div></div></aside>
@@ -181,6 +194,8 @@
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
 let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
+let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
+let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
 
 /* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
 const LANG_KEY = 'email-reader-lang';
@@ -359,6 +374,7 @@ function renderAccountBox() {
       renderAccountBox();
       activeFolder = acc.mailbox || 'INBOX';
       $('folderTitle').textContent = folderLabel(activeFolder);
+      clearSearch(true);
       updateAccount();
       renderList([]);
       loadFolders();
@@ -458,6 +474,7 @@ function chooseFolder(row, label) {
   document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
   $('folderTitle').textContent = label;
   $('count').textContent = label;
+  clearSearch(true);
   updateAccount();
   renderList([]);
   notice('');
@@ -571,7 +588,7 @@ function createAccount() {
 }
 
 function renderList(messages) {
-  const signature = currentLang + '|' + selected + '|' + JSON.stringify(messages);
+  const signature = currentLang + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
   if (signature === listSignature) return;
   listSignature = signature;
   $('list').replaceChildren();
@@ -587,7 +604,10 @@ function renderList(messages) {
 function renderStatus() {
   if (!state) return;
   updateAccount();
-  $('count').textContent = t('countTemplate', {total: state.total, extra: state.total > state.max_messages ? t('countExtra', {n: state.max_messages}) : ''});
+  const extra = state.total > state.max_messages ? t('countExtra', {n: state.max_messages}) : '';
+  $('count').textContent = state.query
+    ? t('searchResults', {q: state.query, total: state.total, extra})
+    : t('countTemplate', {total: state.total, extra});
   $('refresh').disabled = !state.configured || state.refreshing;
   const refreshLabel = state.refreshing ? t('refreshing') : t('refresh');
   $('refresh').querySelector('.label').textContent = refreshLabel;
@@ -599,17 +619,31 @@ function sectionQuery() {
   const params = [];
   if (acc && acc.section) params.push('section=' + encodeURIComponent(acc.section));
   if (activeFolder) params.push('mailbox=' + encodeURIComponent(activeFolder));
+  if (searchQuery) params.push('q=' + encodeURIComponent(searchQuery));
   return params.length ? '?' + params.join('&') : '';
+}
+function clearSearch(silent) {
+  searchQuery = '';
+  if ($('searchInput')) $('searchInput').value = '';
+  if ($('searchClear')) $('searchClear').hidden = true;
+  if (!silent) poll();
+}
+function listKey() {
+  const acc = activeAccount();
+  return (acc ? acc.section : '') + '|' + activeFolder + '|' + searchQuery;
 }
 async function poll() {
   if (polling) return;
   polling = true;
+  const key = listKey();
   try {
-    state = await api('/api/messages' + sectionQuery());
+    const data = await api('/api/messages' + sectionQuery());
+    if (key !== listKey()) return;
+    state = data;
     renderStatus();
     renderList(state.messages);
   } catch (error) { notice(t('noticeService') + ' ' + error.message); }
-  finally { polling = false; }
+  finally { polling = false; if (key !== listKey()) poll(); }
 }
 function linkHref(value) {
   value = (value || '').trim();
@@ -757,30 +791,151 @@ function plainTextNode(text) {
   pre.append(document.createTextNode(text.slice(last)));
   return pre;
 }
+/* 正文内查找：在当前纯文本或 HTML 预览中高亮匹配并上下跳转 */
+function clearFindMarks() {
+  for (const mark of findMarks) {
+    const parent = mark.parentNode;
+    if (!parent) continue;
+    const doc = parent.ownerDocument || document;
+    parent.replaceChild(doc.createTextNode(mark.textContent), mark);
+    parent.normalize();
+  }
+  findMarks = []; findIndex = -1;
+}
+function highlightTextNodes(root, term) {
+  if (!root || !term) return;
+  const doc = root.ownerDocument || document;
+  const lowerTerm = term.toLowerCase();
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      if (!node.nodeValue || !node.nodeValue.toLowerCase().includes(lowerTerm)) return NodeFilter.FILTER_REJECT;
+      const parent = node.parentElement;
+      if (!parent || parent.closest('script,style,noscript,textarea,mark.mail-find')) return NodeFilter.FILTER_REJECT;
+      return NodeFilter.FILTER_ACCEPT;
+    }
+  });
+  const textNodes = [];
+  while (walker.nextNode()) textNodes.push(walker.currentNode);
+  for (const textNode of textNodes) {
+    const text = textNode.nodeValue, lowerText = text.toLowerCase();
+    let start = 0, index, fragment = null;
+    while ((index = lowerText.indexOf(lowerTerm, start)) !== -1) {
+      if (!fragment) fragment = doc.createDocumentFragment();
+      if (index > start) fragment.append(doc.createTextNode(text.slice(start, index)));
+      const mark = doc.createElement('mark');
+      mark.className = 'mail-find';
+      mark.textContent = text.slice(index, index + term.length);
+      fragment.append(mark);
+      findMarks.push(mark);
+      start = index + term.length;
+    }
+    if (fragment) {
+      if (start < text.length) fragment.append(doc.createTextNode(text.slice(start)));
+      textNode.replaceWith(fragment);
+    }
+  }
+}
+function updateFindStatus() {
+  if (!findStatus) return;
+  findStatus.textContent = !findInput || !findInput.value ? '' : findMarks.length ? t('findCount', {index: findIndex + 1, total: findMarks.length}) : t('findNoMatch');
+  if (findButtons) for (const button of findButtons) button.disabled = findMarks.length === 0;
+}
+function focusFindMark(scroll) {
+  for (const mark of findMarks) mark.classList.remove('current');
+  const mark = findMarks[findIndex];
+  if (!mark) { updateFindStatus(); return; }
+  mark.classList.add('current');
+  if (scroll !== false) mark.scrollIntoView({block: 'center', inline: 'nearest'});
+  updateFindStatus();
+}
+function applyFind(term) {
+  lastFindTerm = term || '';
+  clearFindMarks();
+  if (!findRoot) { updateFindStatus(); return; }
+  if (term) highlightTextNodes(findRoot, term);
+  findIndex = findMarks.length ? 0 : -1;
+  focusFindMark();
+}
+function stepFind(delta) {
+  if (!findMarks.length) return;
+  findIndex = (findIndex + delta + findMarks.length) % findMarks.length;
+  focusFindMark();
+}
+function setFindRoot(root) {
+  findRoot = root;
+  applyFind(findInput ? findInput.value : '');
+}
+function injectIframeFindStyle(doc) {
+  if (!doc || !doc.head || doc.getElementById('mail-find-style')) return;
+  const style = doc.createElement('style');
+  style.id = 'mail-find-style';
+  style.textContent = 'mark.mail-find{background:#ffe27a;color:inherit;padding:0;border-radius:2px}mark.mail-find.current{background:#ff9f43}';
+  doc.head.append(style);
+}
 function showMessage(message, mode) {
   lastMessage = message;
   messageMode = mode || (message.text ? 'text' : message.html ? 'html' : 'text');
+  clearFindMarks(); findRoot = null;
   $('reader').replaceChildren();
   const heading = node('h2', '', message.subject || t('noSubject')); heading.id = 'subject';
   const metadata = node('div', 'meta');
   for (const text of [t('from') + message.from, t('to') + message.to, t('date') + message.date]) metadata.append(node('div', '', text));
-  const tools = node('div', 'tools'), content = node('div');
+  const tools = node('div', 'tools'), findBar = node('div', 'find-bar'), content = node('div');
+  findInput = document.createElement('input');
+  findInput.type = 'search'; findInput.placeholder = t('findInMessage'); findInput.setAttribute('aria-label', t('findInMessage'));
+  const prev = node('button', '', t('findPrev')), next = node('button', '', t('findNext'));
+  prev.type = next.type = 'button'; prev.title = t('findPrev'); next.title = t('findNext');
+  prev.setAttribute('aria-label', t('findPrev')); next.setAttribute('aria-label', t('findNext'));
+  findStatus = node('span', 'find-status', '');
+  findButtons = [prev, next];
+  let findTimer = null;
+  findInput.addEventListener('input', () => {
+    clearTimeout(findTimer);
+    findTimer = setTimeout(() => applyFind(findInput.value.trim()), 120);
+  });
+  findInput.addEventListener('keydown', event => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      const term = findInput.value.trim();
+      if (term !== lastFindTerm) applyFind(term); else stepFind(event.shiftKey ? -1 : 1);
+    }
+    if (event.key === 'Escape') { findInput.value = ''; applyFind(''); }
+  });
+  prev.addEventListener('click', () => {
+    const term = findInput.value.trim();
+    if (term !== lastFindTerm) applyFind(term); else stepFind(-1);
+  });
+  next.addEventListener('click', () => {
+    const term = findInput.value.trim();
+    if (term !== lastFindTerm) applyFind(term); else stepFind(1);
+  });
+  findBar.append(node('span', '', t('findInMessage')), findInput, prev, next, findStatus);
   const plain = node('button', '', t('plainText')), html = node('button', '', t('htmlBody'));
   plain.type = html.type = 'button';
   plain.hidden = !message.text; html.hidden = !message.html;
   function view(m) {
     messageMode = m;
+    clearFindMarks(); findRoot = null;
     content.replaceChildren();
     plain.classList.toggle('active', m === 'text'); html.classList.toggle('active', m === 'html');
     if (m === 'html') {
       const frame = document.createElement('iframe');
       frame.title = t('mailHtmlTitle'); frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
+      frame.addEventListener('load', () => {
+        if (!content.contains(frame)) return;
+        injectIframeFindStyle(frame.contentDocument);
+        setFindRoot(frame.contentDocument ? frame.contentDocument.body : null);
+      });
       frame.srcdoc = safeHtml(message.html, message.images); content.append(frame);
-    } else content.append(plainTextNode(message.text || t('noTextBody')));
+    } else {
+      const pre = plainTextNode(message.text || t('noTextBody'));
+      content.append(pre);
+      setFindRoot(pre);
+    }
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
   tools.append(plain, html, node('span', 'hint', t('readerHint')));
-  $('reader').append(heading, metadata, tools, content);
+  $('reader').append(heading, metadata, tools, findBar, content);
   if (message.attachments.length) { const attachments = node('div', '', t('attachments') + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
   view(messageMode);
 }
@@ -815,7 +970,24 @@ $('newSectionName').addEventListener('keydown', event => { if (event.key === 'En
 $('newAccountCancel').addEventListener('click', () => { creatingAccount = false; $('newAccountRow').hidden = true; });
 $('settingsModal').addEventListener('click', event => { if (event.target === $('settingsModal')) $('settingsModal').hidden = true; });
 document.addEventListener('click', event => { if (!$('accountBox').contains(event.target)) closeAccountMenu(); });
-document.addEventListener('keydown', event => { if (event.key === 'Escape') { $('settingsModal').hidden = true; closeAccountMenu(); } });
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { $('settingsModal').hidden = true; closeAccountMenu(); }
+  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
+    const input = document.querySelector('.find-bar input');
+    if (input) { event.preventDefault(); input.focus(); input.select(); }
+  }
+});
+$('searchInput').addEventListener('input', () => {
+  $('searchClear').hidden = !$('searchInput').value;
+  clearTimeout(searchTimer);
+  searchTimer = setTimeout(() => {
+    const next = $('searchInput').value.trim();
+    if (next === searchQuery) return;
+    searchQuery = next;
+    poll();
+  }, 350);
+});
+$('searchClear').addEventListener('click', () => { clearSearch(); $('searchInput').focus(); });
 
 buildSidebar();
 (async () => {

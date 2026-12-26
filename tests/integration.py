@@ -2,6 +2,7 @@
 import argparse
 import base64
 import concurrent.futures
+import email
 import email.policy
 from email.message import EmailMessage
 from email.header import Header
@@ -22,6 +23,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zlib
 
@@ -66,6 +68,22 @@ def sample_message(remote_image_url='https://tracking.invalid/pixel'):
     message.add_attachment(b'not downloaded by the browser', maintype='application', subtype='octet-stream', filename='example.txt')
     # The SMTP generator normalizes line endings even in binary MIME parts.
     return message.as_bytes().replace(binary_placeholder, PNG_BYTES)
+
+
+def searchable_text(raw):
+    """Approximate IMAP SEARCH TEXT over decoded headers and text parts."""
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+        parts = [str(msg.get('subject', '')), str(msg.get('from', '')), str(msg.get('to', ''))]
+        for part in msg.walk():
+            if part.get_content_maintype() == 'text':
+                try:
+                    parts.append(part.get_content())
+                except Exception:
+                    parts.append(part.get_payload(decode=True).decode('utf-8', 'replace'))
+        return '\n'.join(parts).lower()
+    except Exception:
+        return raw.decode('utf-8', 'replace').lower()
 
 
 class MailState:
@@ -147,6 +165,15 @@ class MockImap(socketserver.StreamRequestHandler):
                         if state.delete_after_search:
                             state.messages.clear()
                             state.delete_after_search = False
+                elif upper.startswith('UID SEARCH CHARSET UTF-8 '):
+                    terms = re.findall(r'"((?:\\.|[^"\\])*)"', command)
+                    query = terms[0].replace('\\"', '"').replace('\\\\', '\\') if terms else ''
+                    with state.lock:
+                        state.searches += 1
+                        active = state.folder_messages.get(self.mailbox, state.messages if self.mailbox == 'INBOX' else {})
+                        ids = sorted(uid for uid, message in active.items()
+                                     if query.lower() in searchable_text(message))
+                    self.send('* SEARCH' + ''.join(' ' + str(uid) for uid in ids) + '\r\n' + tag + ' OK SEARCH completed\r\n')
                 elif upper.startswith('UID FETCH '):
                     fields = command.split(' ', 3)
                     wanted = {int(uid) for uid in fields[2].split(',')}
@@ -665,10 +692,19 @@ def run(executable):
                 code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
                 assert code == 200 and body['subject'] == 'project plan', body
                 assert [a['section'] for a in work['accounts']] == ['imap', 'imap.Work']
+                code, found = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects&q=project')
+                assert code == 200 and found['query'] == 'project', found
+                assert [m['uid'] for m in found['messages']] == ['901'], found
+                code, missing = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects&q=missing')
+                assert code == 200 and missing['messages'] == [] and missing['total'] == 0, missing
+                code, chinese = request(multi_port, '/api/messages?q=' + urllib.parse.quote('纯文本正文'))
+                assert code == 200 and [m['uid'] for m in chinese['messages']] == ['101'], chinese
+                assert any('CHARSET UTF-8' in cmd and 'TEXT' in cmd for cmd in state.commands)
             finally:
                 stop(process)
         print('PASS: multiple named [imap.*] accounts with per-section API and default [imap] compatibility')
         print('PASS: IMAP LIST folders and per-mailbox list/message isolation')
+        print('PASS: server-side UID SEARCH across subject, sender and body')
 
         multi_config.write_text(account_section('imap', 2) + account_section('imap', 1), encoding='utf-8-sig')
         invalid = subprocess.run([str(executable), '--config', str(multi_config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)

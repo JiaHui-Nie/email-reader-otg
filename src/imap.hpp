@@ -317,13 +317,13 @@ struct Inbox {
     std::vector<MailItem> items;
     std::size_t total = 0;
 };
-inline Inbox fetchInbox(const Config& config) {
-    auto search = requestImap(config, "UID SEARCH ALL", 32 * 1024 * 1024);
+inline std::vector<std::uint64_t> parseSearchIds(const std::string& raw) {
     std::vector<std::uint64_t> ids;
-    std::istringstream lines(search);
+    std::istringstream lines(raw);
     std::string line;
     bool found = false;
     while (std::getline(lines, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
         if (!starts(lower(line), "* search")) continue;
         found = true;
         std::istringstream numbers(line.substr(8));
@@ -333,6 +333,9 @@ inline Inbox fetchInbox(const Config& config) {
     if (!found) throw std::runtime_error("IMAP server returned an unrecognized SEARCH response");
     std::sort(ids.begin(), ids.end(), std::greater<std::uint64_t>());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+inline Inbox fetchHeadersForIds(const Config& config, std::vector<std::uint64_t> ids) {
     Inbox inbox;
     inbox.total = ids.size();
     if (ids.empty()) return inbox;
@@ -345,6 +348,27 @@ inline Inbox fetchInbox(const Config& config) {
     // result is a valid inbox state rather than a failed refresh that keeps stale mail.
     std::sort(inbox.items.begin(), inbox.items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
     return inbox;
+}
+inline Inbox fetchInbox(const Config& config) {
+    return fetchHeadersForIds(config, parseSearchIds(requestImap(config, "UID SEARCH ALL", 32 * 1024 * 1024)));
+}
+inline std::string imapQuote(const std::string& value) {
+    std::string out = "\"";
+    for (char c : value) {
+        if (c == '\\' || c == '"') out += '\\';
+        out += c;
+    }
+    out += '"';
+    return out;
+}
+inline Inbox fetchSearch(const Config& config, const std::string& query) {
+    if (query.empty()) return fetchInbox(config);
+    if (query.size() > 100 || query.find_first_of("\r\n") != std::string::npos)
+        throw std::runtime_error("Search query must be at most 100 characters on one line");
+    auto quoted = imapQuote(query);
+    auto command = "UID SEARCH CHARSET UTF-8 OR OR OR SUBJECT " + quoted + " FROM " + quoted
+                 + " TO " + quoted + " TEXT " + quoted;
+    return fetchHeadersForIds(config, parseSearchIds(requestImap(config, command, 32 * 1024 * 1024)));
 }
 struct FolderInfo {
     std::string name, attributes;

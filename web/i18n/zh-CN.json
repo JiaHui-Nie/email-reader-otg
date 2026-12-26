@@ -95,5 +95,13 @@
   "remoteImagesNo": "否（默认，不向图片服务器发请求）",
   "idle": "IMAP IDLE 实时推送",
   "idleNo": "否（默认）",
-  "idleYes": "是（需服务器支持）"
+  "idleYes": "是（需服务器支持）",
+  "searchPlaceholder": "搜索主题、发件人、正文…",
+  "searchClear": "清除搜索",
+  "searchResults": "搜索「{q}」· {total} 封{extra}",
+  "findInMessage": "正文内查找",
+  "findPrev": "上一个",
+  "findNext": "下一个",
+  "findCount": "{index} / {total}",
+  "findNoMatch": "无匹配"
 }

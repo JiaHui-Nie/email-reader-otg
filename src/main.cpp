@@ -28,11 +28,11 @@ inline void respond(httplib::Response& response, const Json& value, int status =
 
 struct MailboxCache {
     std::mutex mutex;
-    std::mutex refreshMutex;
-    Inbox inbox;
-    bool refreshing = false;
-    std::chrono::steady_clock::time_point lastRefresh{};
-    std::string error, lastSuccess;
+    std::mutex refreshMutex, searchMutex;
+    Inbox inbox, searchInbox;
+    bool refreshing = false, searchValid = false;
+    std::chrono::steady_clock::time_point lastRefresh{}, searchStamp{};
+    std::string error, lastSuccess, searchQuery, searchError;
 };
 
 struct AccountState {
@@ -95,6 +95,33 @@ struct AccountState {
             // server is not hammered on every 2-second page poll.
             cache->lastRefresh = std::chrono::steady_clock::now();
         }
+    }
+    std::pair<Inbox, std::string> search(const std::string& mailbox, const std::string& query) {
+        auto* cache = cacheFor(mailbox);
+        auto scoped = scopedConfig(mailbox);
+        std::lock_guard<std::mutex> serialize(cache->searchMutex);
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            if (cache->searchValid && cache->searchQuery == query && cache->searchStamp >= cache->lastRefresh)
+                return {cache->searchInbox, cache->searchError};
+        }
+        Inbox found;
+        std::string failure;
+        try {
+            found = fetchSearch(scoped, query);
+        } catch (const std::exception& e) {
+            failure = app->redactAll(e.what());
+            log("ERROR", config.section + " / " + mailbox + " search: " + failure);
+        }
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            cache->searchInbox = found;
+            cache->searchQuery = query;
+            cache->searchError = failure;
+            cache->searchStamp = std::chrono::steady_clock::now();
+            cache->searchValid = true;
+        }
+        return {std::move(found), std::move(failure)};
     }
     Json folders(bool force) {
         std::lock_guard<std::mutex> lock(foldersMutex);
@@ -161,22 +188,37 @@ public:
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.
-    Json snapshot(const std::string& section, const std::string& mailbox) {
+    Json snapshot(const std::string& section, const std::string& mailbox, const std::string& query) {
         auto* state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto target = mailbox.empty() ? state->config.mailbox : mailbox;
         auto* cache = state->cacheFor(target);
         if (state->config.ready()) state->performRefresh(target, false);
-        std::lock_guard<std::mutex> lock(cache->mutex);
+        Inbox view;
+        std::string searchError;
+        if (!query.empty() && state->config.ready()) {
+            auto result = state->search(target, query);
+            view = std::move(result.first);
+            searchError = std::move(result.second);
+        }
+        bool refreshing, configured = state->config.ready();
+        std::string lastSuccess, error;
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            if (query.empty()) view = cache->inbox;
+            refreshing = cache->refreshing;
+            lastSuccess = cache->lastSuccess;
+            error = searchError.empty() ? cache->error : searchError;
+        }
         auto items = Json::array();
-        for (const auto& item : cache->inbox.items) items.push_back(itemJson(item));
+        for (const auto& item : view.items) items.push_back(itemJson(item));
         auto accounts = Json::array();
         for (const auto& account : app_.accounts) accounts.push_back(accountJson(account));
-        return {{"configured", state->config.ready()}, {"account", state->config.username},
-                {"section", state->config.section}, {"mailbox", target},
+        return {{"configured", configured}, {"account", state->config.username},
+                {"section", state->config.section}, {"mailbox", target}, {"query", query},
                 {"refresh_interval", state->config.refreshSeconds}, {"max_messages", state->config.maxMessages},
-                {"refreshing", cache->refreshing}, {"last_success", cache->lastSuccess}, {"error", cache->error},
-                {"total", cache->inbox.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
+                {"refreshing", refreshing}, {"last_success", lastSuccess}, {"error", error},
+                {"total", view.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
     Json message(const std::string& section, const std::string& mailbox, std::uint64_t uid) const {
         auto* state = find(section);
@@ -285,7 +327,7 @@ int run(const std::vector<fs::path>& arguments) {
         catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
     });
     server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
-        try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"))); }
+        try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"), request.get_param_value("q"))); }
         catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
     });
     server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
