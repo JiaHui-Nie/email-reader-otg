@@ -26,62 +26,96 @@ inline void respond(httplib::Response& response, const Json& value, int status =
     response.set_content(value.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json; charset=utf-8");
 }
 
-struct AccountState {
-    const AppConfig* app = nullptr;
-    Config config;
+struct MailboxCache {
     std::mutex mutex;
     std::mutex refreshMutex;
     Inbox inbox;
     bool refreshing = false;
     std::chrono::steady_clock::time_point lastRefresh{};
     std::string error, lastSuccess;
+};
+
+struct AccountState {
+    const AppConfig* app = nullptr;
+    Config config;
+    std::mutex cachesMutex;
+    std::map<std::string, std::unique_ptr<MailboxCache>> caches;
+    std::mutex foldersMutex;
+    Json foldersCache = Json::array();
+    std::chrono::steady_clock::time_point foldersStamp{};
     std::thread starter;
 
     explicit AccountState(const AppConfig& owner, Config c) : app(&owner), config(std::move(c)) {
-        if (!config.ready())
-            error = "Fill in " + config.section + ".server, .username and .password in config.ini, then restart the application.";
+        cacheFor(config.mailbox);
     }
     ~AccountState() { stop(); }
     AccountState(const AccountState&) = delete;
     AccountState& operator=(const AccountState&) = delete;
 
-    void performRefresh(bool force) {
-        std::lock_guard<std::mutex> serialize(refreshMutex);
+    MailboxCache* cacheFor(const std::string& mailbox) {
+        auto key = lower(mailbox);
+        std::lock_guard<std::mutex> lock(cachesMutex);
+        auto& slot = caches[key];
+        if (!slot) slot = std::make_unique<MailboxCache>();
+        return slot.get();
+    }
+    Config scopedConfig(const std::string& mailbox) const {
+        Config copy = config;
+        copy.mailbox = mailbox;
+        return copy;
+    }
+
+    void performRefresh(const std::string& mailbox, bool force) {
+        auto* cache = cacheFor(mailbox);
+        auto scoped = scopedConfig(mailbox);
+        std::lock_guard<std::mutex> serialize(cache->refreshMutex);
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            if (!force && std::chrono::steady_clock::now() - lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
-            refreshing = true;
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            if (!force && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
+            cache->refreshing = true;
         }
         auto began = std::chrono::steady_clock::now();
         Inbox fresh;
         std::string failure;
         try {
-            log("INFO", "Refreshing " + config.section + " inbox at " + config.server + ':' + std::to_string(config.imapPort));
-            fresh = fetchInbox(config);
+            log("INFO", "Refreshing " + config.section + " / " + mailbox + " at " + config.server + ':' + std::to_string(config.imapPort));
+            fresh = fetchInbox(scoped);
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-            log("INFO", config.section + " inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
+            log("INFO", config.section + " / " + mailbox + " refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
         } catch (const std::exception& e) {
             failure = app->redactAll(e.what());
-            log("ERROR", config.section + ": " + failure);
+            log("ERROR", config.section + " / " + mailbox + ": " + failure);
         }
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            refreshing = false;
-            error = std::move(failure);
-            if (error.empty()) { inbox = std::move(fresh); lastSuccess = timestamp(); }
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            cache->refreshing = false;
+            cache->error = std::move(failure);
+            if (cache->error.empty()) { cache->inbox = std::move(fresh); cache->lastSuccess = timestamp(); }
             // Both success and failure count as a refresh so a slow or broken
             // server is not hammered on every 2-second page poll.
-            lastRefresh = std::chrono::steady_clock::now();
+            cache->lastRefresh = std::chrono::steady_clock::now();
         }
+    }
+    Json folders(bool force) {
+        std::lock_guard<std::mutex> lock(foldersMutex);
+        if (!force && !foldersCache.empty() &&
+            std::chrono::steady_clock::now() - foldersStamp < std::chrono::seconds(60)) return foldersCache;
+        auto list = fetchFolders(config);
+        Json result = Json::array();
+        for (const auto& folder : list) result.push_back({{"name", folder.name}, {"attributes", folder.attributes}});
+        foldersCache = std::move(result);
+        foldersStamp = std::chrono::steady_clock::now();
+        return foldersCache;
     }
     void start() {
         if (!config.ready()) return;
+        auto* cache = cacheFor(config.mailbox);
         {
-            std::lock_guard<std::mutex> lock(mutex);
-            refreshing = true;
-            lastRefresh = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            cache->refreshing = true;
+            cache->lastRefresh = std::chrono::steady_clock::now();
         }
-        starter = std::thread([this] { performRefresh(true); });
+        starter = std::thread([this] { performRefresh(config.mailbox, true); });
     }
     void stop() { if (starter.joinable()) starter.join(); }
 };
@@ -104,46 +138,53 @@ public:
     ~MailService() { stop(); }
     void start() { for (const auto& state : states_) state->start(); }
     void stop() { for (const auto& state : states_) state->stop(); }
-    std::vector<std::string> sections() const {
-        std::vector<std::string> result;
-        for (const auto& state : states_) result.push_back(state->config.section);
-        return result;
-    }
     bool has(const std::string& section) const { return find(section) != nullptr; }
-    bool requestRefresh(const std::string& section) {
+    bool requestRefresh(const std::string& section, const std::string& mailbox) {
         if (section.empty()) {
             bool any = false;
-            for (const auto& state : states_) if (state->config.ready()) { state->performRefresh(true); any = true; }
+            for (const auto& state : states_) if (state->config.ready()) {
+                state->performRefresh(mailbox.empty() ? state->config.mailbox : mailbox, true);
+                any = true;
+            }
             return any;
         }
         auto* state = find(section);
-        if (!state || !state->config.ready()) return false;
-        state->performRefresh(true);
+        if (!state) throw std::runtime_error("Unknown account section");
+        if (!state->config.ready()) return false;
+        state->performRefresh(mailbox.empty() ? state->config.mailbox : mailbox, true);
         return true;
+    }
+    Json folders(const std::string& section, bool force) {
+        auto* state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        return {{"section", state->config.section}, {"folders", state->folders(force)}};
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.
-    Json snapshot(const std::string& section) {
+    Json snapshot(const std::string& section, const std::string& mailbox) {
         auto* state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        if (state->config.ready()) state->performRefresh(false);
-        std::lock_guard<std::mutex> lock(state->mutex);
+        auto target = mailbox.empty() ? state->config.mailbox : mailbox;
+        auto* cache = state->cacheFor(target);
+        if (state->config.ready()) state->performRefresh(target, false);
+        std::lock_guard<std::mutex> lock(cache->mutex);
         auto items = Json::array();
-        for (const auto& item : state->inbox.items) items.push_back(itemJson(item));
+        for (const auto& item : cache->inbox.items) items.push_back(itemJson(item));
         auto accounts = Json::array();
         for (const auto& account : app_.accounts) accounts.push_back(accountJson(account));
         return {{"configured", state->config.ready()}, {"account", state->config.username},
-                {"section", state->config.section}, {"mailbox", state->config.mailbox},
+                {"section", state->config.section}, {"mailbox", target},
                 {"refresh_interval", state->config.refreshSeconds}, {"max_messages", state->config.maxMessages},
-                {"refreshing", state->refreshing}, {"last_success", state->lastSuccess}, {"error", state->error},
-                {"total", state->inbox.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
+                {"refreshing", cache->refreshing}, {"last_success", cache->lastSuccess}, {"error", cache->error},
+                {"total", cache->inbox.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
-    Json message(const std::string& section, std::uint64_t uid) const {
+    Json message(const std::string& section, const std::string& mailbox, std::uint64_t uid) const {
         auto* state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
-        log("INFO", "Reading message UID " + std::to_string(uid) + " from " + state->config.section);
-        auto raw = fetchMessage(state->config, uid);
+        auto scoped = state->scopedConfig(mailbox.empty() ? state->config.mailbox : mailbox);
+        log("INFO", "Reading message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
+        auto raw = fetchMessage(scoped, uid);
         FetchRecord record;
         record.uid = uid; record.literal = raw;
         auto item = itemJson(makeMailItem(record));
@@ -235,19 +276,23 @@ int run(const std::vector<fs::path>& arguments) {
             respond(response, {{"error", "Cannot read language pack"}}, 500);
         }
     });
-    server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
+    auto defaultSection = [&](const httplib::Request& request) {
         auto section = request.get_param_value("section");
-        if (section.empty()) section = config.accounts.empty() ? "imap" : config.accounts.front().section;
-        try { respond(response, service.snapshot(section)); }
+        return section.empty() ? (config.accounts.empty() ? "imap" : config.accounts.front().section) : section;
+    };
+    server.Get("/api/folders", [&](const httplib::Request& request, httplib::Response& response) {
+        try { respond(response, service.folders(defaultSection(request), request.get_param_value("refresh") == "1")); }
+        catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
+    });
+    server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
+        try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"))); }
         catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
     });
     server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
         try {
             auto uid = std::stoull(request.matches[1].str());
             if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
-            auto section = request.get_param_value("section");
-            if (section.empty()) section = config.accounts.empty() ? "imap" : config.accounts.front().section;
-            respond(response, service.message(section, uid));
+            respond(response, service.message(defaultSection(request), request.get_param_value("mailbox"), uid));
         } catch (const std::exception& e) {
             auto error = config.redactAll(e.what());
             log("ERROR", error);
@@ -257,7 +302,7 @@ int run(const std::vector<fs::path>& arguments) {
     server.Post("/api/refresh", [&](const httplib::Request& request, httplib::Response& response) {
         auto section = request.get_param_value("section");
         try {
-            if (service.requestRefresh(section)) respond(response, {{"ok", true}}, 202);
+            if (service.requestRefresh(section, request.get_param_value("mailbox"))) respond(response, {{"ok", true}}, 202);
             else respond(response, {{"error", "Fill in config.ini and restart the application"}}, 503);
         } catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
     });

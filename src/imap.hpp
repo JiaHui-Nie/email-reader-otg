@@ -346,6 +346,64 @@ inline Inbox fetchInbox(const Config& config) {
     std::sort(inbox.items.begin(), inbox.items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
     return inbox;
 }
+struct FolderInfo {
+    std::string name, attributes;
+};
+inline std::string parseImapAtom(const std::string& raw, std::size_t& pos, const std::string& password) {
+    if (pos >= raw.size()) throw std::runtime_error("Truncated IMAP LIST response");
+    if (raw[pos] == '"') {
+        ++pos;
+        std::string out;
+        while (pos < raw.size() && raw[pos] != '"') {
+            if (raw[pos] == '\\' && pos + 1 < raw.size()) { out += raw[++pos]; ++pos; }
+            else out += raw[pos++];
+        }
+        if (pos >= raw.size()) throw std::runtime_error("Truncated IMAP LIST quoted string");
+        ++pos;
+        return out;
+    }
+    if (raw[pos] == '{') {
+        auto close = raw.find('}', pos);
+        if (close == std::string::npos) throw std::runtime_error("Truncated IMAP LIST literal");
+        auto length = std::stoull(raw.substr(pos + 1, close - pos - 1));
+        pos = close + 1;
+        if (pos < raw.size() && raw[pos] == '\r') ++pos;
+        if (pos < raw.size() && raw[pos] == '\n') ++pos;
+        if (length > raw.size() - pos) throw std::runtime_error("Truncated IMAP LIST literal");
+        auto out = raw.substr(pos, static_cast<std::size_t>(length));
+        pos += static_cast<std::size_t>(length);
+        return out;
+    }
+    auto end = raw.find_first_of(" \r\n", pos);
+    if (end == std::string::npos) end = raw.size();
+    auto out = raw.substr(pos, end - pos);
+    pos = end;
+    if (out.empty()) throw std::runtime_error("IMAP command rejected: " + redact(raw.substr(pos), password));
+    return out;
+}
+inline std::vector<FolderInfo> fetchFolders(const Config& config) {
+    auto raw = requestImap(config, "LIST \"\" \"*\"", 4 * 1024 * 1024);
+    std::vector<FolderInfo> folders;
+    std::size_t pos = 0;
+    while (pos < raw.size()) {
+        auto lineEnd = raw.find('\n', pos);
+        if (lineEnd == std::string::npos) lineEnd = raw.size();
+        auto line = raw.substr(pos, lineEnd - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!starts(lower(line), "* list ")) { pos = std::min(raw.size(), lineEnd + 1); continue; }
+        std::size_t cursor = pos + 7;
+        auto attributes = parseImapAtom(raw, cursor, config.password);
+        while (cursor < raw.size() && (raw[cursor] == ' ' || raw[cursor] == '\t')) ++cursor;
+        auto delimiter = parseImapAtom(raw, cursor, config.password);
+        (void)delimiter;
+        while (cursor < raw.size() && (raw[cursor] == ' ' || raw[cursor] == '\t')) ++cursor;
+        auto name = parseImapAtom(raw, cursor, config.password);
+        if (!name.empty()) folders.push_back({std::move(name), lower(attributes)});
+        auto next = raw.find('\n', cursor);
+        pos = next == std::string::npos ? raw.size() : next + 1;
+    }
+    return folders;
+}
 inline std::string fetchMessage(const Config& config, std::uint64_t uid) {
     auto id = std::to_string(uid);
     auto sizeRecords = parseFetch(requestImap(config, "UID FETCH " + id + " (UID RFC822.SIZE)", 65536));

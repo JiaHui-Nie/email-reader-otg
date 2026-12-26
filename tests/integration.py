@@ -84,6 +84,7 @@ class MailState:
         self.force_disconnect = False
         self.delete_after_search = False
         self.noop_drain_size = 0
+        self.folder_messages = {}
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -93,6 +94,7 @@ class MockImap(socketserver.StreamRequestHandler):
 
     def handle(self):
         state = self.server.state
+        self.mailbox = 'INBOX'
         self.request.settimeout(10)
         self.send('* OK local integration-test IMAP\r\n')
         try:
@@ -121,16 +123,25 @@ class MockImap(socketserver.StreamRequestHandler):
                             state.logins += 1
                         self.send(tag + ' OK LOGIN completed\r\n')
                 elif upper.startswith(('SELECT ', 'EXAMINE ')):
+                    self.mailbox = command.split(' ', 1)[1].strip('"')
                     with state.lock:
-                        count = len(state.messages)
+                        count = len(state.folder_messages.get(self.mailbox, state.messages if self.mailbox == 'INBOX' else {}))
                     self.send('* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* OK [UIDVALIDITY 42] Stable UIDs\r\n%s OK [READ-WRITE] SELECT completed\r\n' % (count, tag))
+                elif upper.startswith('LIST '):
+                    self.send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "Sent"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "Drafts"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "Work/Projects"\r\n'
+                              '* LIST (\\Noselect \\HasChildren) "/" "Work"\r\n'
+                              + tag + ' OK LIST completed\r\n')
                 elif upper == 'UID SEARCH ALL':
                     delay = self.server.state.search_delay
                     if delay:
                         time.sleep(delay)
                     with state.lock:
                         state.searches += 1
-                        ids = sorted(state.messages)
+                        active = state.folder_messages.get(self.mailbox, state.messages if self.mailbox == 'INBOX' else {})
+                        ids = sorted(active)
                     self.send('* SEARCH' + ''.join(' ' + str(uid) for uid in ids) + '\r\n' + tag + ' OK SEARCH completed\r\n')
                     with state.lock:
                         if state.delete_after_search:
@@ -140,7 +151,8 @@ class MockImap(socketserver.StreamRequestHandler):
                     fields = command.split(' ', 3)
                     wanted = {int(uid) for uid in fields[2].split(',')}
                     with state.lock:
-                        messages = sorted(state.messages.items())
+                        active = state.folder_messages.get(self.mailbox, state.messages if self.mailbox == 'INBOX' else {})
+                        messages = sorted(active.items())
                         chunk_size = state.fetch_chunk_size
                         fail_completion = state.fail_fetch_completion and 'BODY.PEEK[' in upper
                     response = []
@@ -616,6 +628,9 @@ def run(executable):
 
         with state.lock:
             state.messages[101] = sample_message()
+            state.folder_messages['Work/Projects'] = {
+                901: b'From: boss@example.test\r\nSubject: project plan\r\n\r\nhello\r\n'
+            }
         multi_port = unused_port()
         multi_config = temp / 'multi.ini'
         def account_section(name, max_messages):
@@ -641,9 +656,19 @@ def run(executable):
                 assert code == 200 and '你好，这是纯文本正文。' in message['text'], message
                 assert request(multi_port, '/api/messages?section=imap.Missing')[0] == 404
                 assert request(multi_port, '/api/refresh?section=imap.Work', method='POST')[0] == 202
+                code, folders = request(multi_port, '/api/folders?section=imap.Work')
+                assert code == 200 and len(folders['folders']) == 5, folders
+                assert {'INBOX', 'Sent', 'Work/Projects'} <= {f['name'] for f in folders['folders']}, folders
+                code, work = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects')
+                assert code == 200 and work['mailbox'] == 'Work/Projects', work
+                assert [m['uid'] for m in work['messages']] == ['901'], work
+                code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
+                assert code == 200 and body['subject'] == 'project plan', body
+                assert [a['section'] for a in work['accounts']] == ['imap', 'imap.Work']
             finally:
                 stop(process)
         print('PASS: multiple named [imap.*] accounts with per-section API and default [imap] compatibility')
+        print('PASS: IMAP LIST folders and per-mailbox list/message isolation')
 
         multi_config.write_text(account_section('imap', 2) + account_section('imap', 1), encoding='utf-8-sig')
         invalid = subprocess.run([str(executable), '--config', str(multi_config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
