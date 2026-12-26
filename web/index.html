@@ -121,6 +121,9 @@
     #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
     .attachment-link { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border: 1px solid #dfe6ef; border-radius: 7px; background: #f6f9fd; color: #1f5da1; text-decoration: none; font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
     .attachment-link:hover { background: #e8f1fc; border-color: #b9d0ec; }
+    .mail-menu { position: fixed; z-index: 15; min-width: 190px; padding: 4px; background: #fff; border: 1px solid #dfe6ef; border-radius: 8px; box-shadow: 0 8px 24px rgba(24, 39, 75, .16); }
+    .mail-menu button { display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent; color: #243247; font-size: 13px; white-space: nowrap; cursor: pointer; }
+    .mail-menu button:hover, .mail-menu button:focus-visible { background: #eef4fb; outline: none; }
     [hidden] { display: none !important; }
     @media(max-width: 800px) { main { grid-template-columns: 1fr; grid-template-rows: minmax(0,34vh) minmax(0,1fr); margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
 
@@ -167,6 +170,7 @@
     <button class="btn-primary" id="loginSubmit" type="button" data-i18n="loginButton">进入</button>
   </div>
 </div>
+<div class="mail-menu" id="mailMenu" role="menu" hidden><button id="mailDownload" type="button" role="menuitem"></button></div>
 <div class="app">
   <nav class="sidebar" id="sidebar" aria-label="侧栏导航">
     <div class="account" id="accountBox"></div>
@@ -228,6 +232,7 @@ let folderDelimiter = '/', closedFolders = new Set(), folderAccount = null;
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
 let sessionRemoteImages = false;
+let readerUid = '', readerSection = '', readerMailbox = '', mailMenuTarget = null;
 let needsLogin = false, appStarted = false;
 
 /* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
@@ -1098,6 +1103,7 @@ function renderList(messages) {
   const signature = currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
   if (signature === listSignature) return;
   listSignature = signature;
+  closeMailMenu();
   $('list').replaceChildren();
   if (!messages.length) { $('list').append(node('div', 'empty', state && state.configured ? (state.refreshing ? t('readingMailbox') : t('noMessages')) : t('fillConfig'))); return; }
   for (const message of messages) {
@@ -1105,6 +1111,7 @@ function renderList(messages) {
     button.type = 'button'; button.dataset.uid = message.uid;
     button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', formatMailDate(message.date)));
     button.addEventListener('click', () => openMail(message.uid));
+    button.addEventListener('contextmenu', event => { event.preventDefault(); openMailMenu(event, message, button); });
     $('list').append(button);
   }
 }
@@ -1593,6 +1600,7 @@ function formatBytes(n) {
 }
 function showMessage(message, mode) {
   lastMessage = message;
+  readerUid = message && message.uid != null ? String(message.uid) : '';
   messageMode = mode || (message.text ? 'text' : message.html ? 'html' : 'text');
   clearFindMarks(); findRoot = null;
   $('reader').replaceChildren();
@@ -1695,9 +1703,55 @@ function showMessage(message, mode) {
   }
   view(messageMode);
 }
+function rawMailUrl(uid, section, mailbox) {
+  const params = [];
+  if (section) params.push('section=' + encodeURIComponent(section));
+  if (mailbox) params.push('mailbox=' + encodeURIComponent(mailbox));
+  return '/api/raw/' + encodeURIComponent(uid) + (params.length ? '?' + params.join('&') : '');
+}
+function downloadRawMail(uid, section, mailbox) {
+  if (!uid) return false;
+  const link = document.createElement('a');
+  link.href = rawMailUrl(uid, section, mailbox);
+  link.download = '';
+  link.hidden = true;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  return true;
+}
+function closeMailMenu() {
+  const menu = $('mailMenu');
+  if (menu && !menu.hidden) menu.hidden = true;
+  mailMenuTarget = null;
+}
+function openMailMenu(event, message, button) {
+  const menu = $('mailMenu'), item = $('mailDownload');
+  if (!menu || !item || !message || message.uid == null) return;
+  const acc = activeAccount();
+  mailMenuTarget = {uid: String(message.uid), section: acc && acc.section ? acc.section : '', mailbox: activeFolder || ''};
+  item.textContent = t('downloadEml');
+  closeAccountMenu();
+  const box = button ? button.getBoundingClientRect() : {left: 0, bottom: 0};
+  const anchorX = event.clientX || box.left + 12;
+  const anchorY = event.clientY || box.bottom - 4;
+  menu.style.visibility = 'hidden';
+  menu.hidden = false;
+  const margin = 6;
+  const x = Math.max(margin, Math.min(anchorX, window.innerWidth - menu.offsetWidth - margin));
+  const y = Math.max(margin, Math.min(anchorY, window.innerHeight - menu.offsetHeight - margin));
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+  menu.style.visibility = '';
+}
 async function openMail(uid) {
   selected = uid;
   const version = ++selectionVersion;
+  lastMessage = null;
+  readerUid = '';
+  const acc = activeAccount();
+  readerSection = acc && acc.section ? acc.section : '';
+  readerMailbox = activeFolder || '';
   document.querySelectorAll('.mail').forEach(button => button.classList.toggle('selected', button.dataset.uid === uid));
   $('reader').replaceChildren(node('div', 'empty', t('loadingMessage')));
   try {
@@ -1714,6 +1768,11 @@ async function refreshInbox() {
 $('settingsClose').addEventListener('click', closeSettings);
 $('settingsCancel').addEventListener('click', closeSettings);
 $('settingsSave').addEventListener('click', saveSettings);
+$('mailDownload').addEventListener('click', () => {
+  const target = mailMenuTarget;
+  closeMailMenu();
+  if (target) downloadRawMail(target.uid, target.section, target.mailbox);
+});
 $('cfgLanguage').addEventListener('change', async event => {
   languagePref = event.target.value;
   try { localStorage.setItem(LANG_KEY, languagePref); } catch (_) {}
@@ -1738,12 +1797,23 @@ $('newAccountConfirm').addEventListener('click', createAccount);
 $('newSectionName').addEventListener('keydown', event => { if (event.key === 'Enter') createAccount(); });
 $('newAccountCancel').addEventListener('click', () => { creatingAccount = false; $('newAccountRow').hidden = true; });
 $('settingsModal').addEventListener('click', event => { if (event.target === $('settingsModal')) closeSettings(); });
-document.addEventListener('click', event => { if (!$('accountBox').contains(event.target)) closeAccountMenu(); });
+document.addEventListener('click', event => {
+  if (!$('accountBox').contains(event.target)) closeAccountMenu();
+  if (!$('mailMenu').contains(event.target)) closeMailMenu();
+});
+document.addEventListener('contextmenu', event => { if (!event.defaultPrevented) closeMailMenu(); });
+document.addEventListener('scroll', closeMailMenu, true);
+window.addEventListener('resize', closeMailMenu);
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); }
-  if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
+  if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); closeMailMenu(); }
+  const shortcut = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey;
+  if (shortcut && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
     const input = document.querySelector('#reader .tools input[type="search"]');
     if (input) { event.preventDefault(); input.focus(); input.select(); }
+  }
+  if (shortcut && event.key.toLowerCase() === 's' && lastMessage && readerUid && $('settingsModal').hidden) {
+    event.preventDefault();
+    downloadRawMail(readerUid, readerSection, readerMailbox);
   }
 });
 $('searchInput').addEventListener('input', () => {

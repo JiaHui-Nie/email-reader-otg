@@ -133,13 +133,42 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         if path == '/test-settings':
             self.send_json(200, {'posted': self.server.posted_settings, 'pings': self.server.pings})
             return
+        if path == '/test-downloads':
+            self.send_json(200, {'raw': self.server.raw_requests})
+            return
+        if path.startswith('/api/raw/'):
+            self.server.raw_requests.append(self.path)
+            uid = path.rsplit('/', 1)[-1]
+            body = ('From: sender@example.test\r\nTo: demo@example.test\r\nSubject: Test %s\r\n\r\nBody' % uid).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'message/rfc822')
+            self.send_header('Content-Disposition', 'attachment; filename="message-%s.eml"' % uid)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if path.startswith('/api/message/'):
+            uid = path.rsplit('/', 1)[-1]
+            self.send_json(200, {'uid': uid, 'subject': '测试邮件 ' + uid, 'from': 'Sender <sender@example.test>',
+                                 'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
+                                 'text': '正文内容', 'html': '', 'images': [], 'attachments': [],
+                                 'load_remote_images': False, 'high_fidelity': False})
+            return
         if path in ('/api/messages', '/test-requests', '/api/folders'):
             if path == '/api/folders':
                 data = self.server.folders
             elif path == '/test-requests':
                 data = self.server.forbidden
             else:
-                data = {'configured': True, 'total': 3, 'max_messages': 20, 'messages': [],
+                data = {'configured': True, 'total': 3, 'max_messages': 20,
+                        'messages': [
+                            {'uid': '101', 'subject': '可下载的测试邮件', 'from': 'Sender <sender@example.test>',
+                             'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
+                             'seen': True, 'size': 1234},
+                            {'uid': '102', 'subject': '第二封邮件', 'from': 'Other <other@example.test>',
+                             'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 11:00:00 +0800',
+                             'seen': True, 'size': 567}
+                        ],
                         'account': 'demo@example.test', 'mailbox': 'INBOX', 'last_success': '2026-12-26 10:00:00'}
             body = json.dumps(data).encode('utf-8')
             self.send_response(200)
@@ -213,6 +242,7 @@ def main():
         server.forbidden = []
         server.posted_settings = []
         server.pings = 0
+        server.raw_requests = []
         server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
         server.folders = {
