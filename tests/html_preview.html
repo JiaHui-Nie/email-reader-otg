@@ -171,6 +171,22 @@ appFrame.addEventListener('load', async () => {
     });
     check(htmlFindReady, 'HTML 正文 iframe 加载后已注入查找高亮样式');
     htmlFrame = htmlReader.querySelector('iframe');
+    const appCssText = app.document.querySelector('style').textContent;
+    check(appCssText.includes('::-webkit-scrollbar-track { background: transparent')
+      && appCssText.includes('background-clip: padding-box')
+      && appCssText.includes('@supports not selector(::-webkit-scrollbar)'),
+      '主界面为滚动区域定义透明轨道、圆角内缩滑块与 Firefox 细滚动条降级样式');
+    const sideThumb = app.getComputedStyle(app.document.getElementById('sidebar')).getPropertyValue('--sb-thumb').trim();
+    const readerThumb = app.getComputedStyle(app.document.getElementById('reader')).getPropertyValue('--sb-thumb').trim();
+    check(sideThumb && readerThumb && sideThumb !== readerThumb
+      && /^rgba\(255,\s*255,\s*255,/.test(sideThumb) && /^rgba\(36,\s*50,\s*71,/.test(readerThumb),
+      '深色侧栏使用浅色半透明滑块，浅色列表/正文区域使用深色半透明滑块');
+    const htmlScrollbarStyle = htmlFrame.contentDocument.getElementById('mail-scrollbar-style');
+    check(htmlScrollbarStyle
+      && htmlScrollbarStyle.textContent.includes('::-webkit-scrollbar-track{background:transparent !important')
+      && htmlScrollbarStyle.textContent.includes('background-clip:padding-box !important')
+      && htmlScrollbarStyle.textContent.includes('scrollbar-color:rgba(128,140,156,.55) transparent'),
+      'HTML 正文 iframe 注入透明轨道滚动条样式，深色邮件也不出现系统白色轨道');
     const htmlFindInput = htmlReader.querySelector('.tools input[type="search"]');
     htmlFindInput.value = '可见';
     app.applyFind('可见');
