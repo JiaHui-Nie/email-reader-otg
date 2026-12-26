@@ -592,6 +592,24 @@ struct FolderInfo {
 };
 inline std::string parseImapAtom(const std::string& raw, std::size_t& pos, const std::string& password) {
     if (pos >= raw.size()) throw std::runtime_error("Truncated IMAP LIST response");
+    if (raw[pos] == '(') {
+        // LIST attributes are a parenthesized, space-separated flag list such as
+        // (\HasNoChildren \Sent); keep it as one token instead of splitting on spaces.
+        std::string out(1, raw[pos++]);
+        bool quoted = false;
+        while (pos < raw.size()) {
+            char c = raw[pos++];
+            out += c;
+            if (quoted) {
+                if (c == '\\' && pos < raw.size()) out += raw[pos++];
+                else if (c == '"') quoted = false;
+                continue;
+            }
+            if (c == '"') quoted = true;
+            else if (c == ')') return out;
+        }
+        throw std::runtime_error("Truncated IMAP LIST attributes");
+    }
     if (raw[pos] == '"') {
         ++pos;
         std::string out;
@@ -622,9 +640,14 @@ inline std::string parseImapAtom(const std::string& raw, std::size_t& pos, const
     if (out.empty()) throw std::runtime_error("IMAP command rejected: " + redact(raw.substr(pos), password));
     return out;
 }
-inline std::vector<FolderInfo> fetchFolders(const Config& config) {
-    auto raw = requestImap(config, "LIST \"\" \"*\"", 4 * 1024 * 1024);
+struct FolderList {
+    std::string delimiter;
     std::vector<FolderInfo> folders;
+};
+inline FolderList fetchFolders(const Config& config) {
+    auto raw = requestImap(config, "LIST \"\" \"*\"", 4 * 1024 * 1024);
+    FolderList result;
+    bool sawRecord = false;
     std::size_t pos = 0;
     while (pos < raw.size()) {
         auto lineEnd = raw.find('\n', pos);
@@ -636,14 +659,19 @@ inline std::vector<FolderInfo> fetchFolders(const Config& config) {
         auto attributes = parseImapAtom(raw, cursor, config.password);
         while (cursor < raw.size() && (raw[cursor] == ' ' || raw[cursor] == '\t')) ++cursor;
         auto delimiter = parseImapAtom(raw, cursor, config.password);
-        (void)delimiter;
+        // The delimiter tells clients how hierarchy levels are separated (for
+        // example "/" on Dovecot/Gmail or "." on Courier); NIL or "" means flat.
+        if (!sawRecord) {
+            sawRecord = true;
+            if (lower(delimiter) != "nil") result.delimiter = delimiter;
+        }
         while (cursor < raw.size() && (raw[cursor] == ' ' || raw[cursor] == '\t')) ++cursor;
         auto name = parseImapAtom(raw, cursor, config.password);
-        if (!name.empty()) folders.push_back({std::move(name), lower(attributes)});
+        if (!name.empty()) result.folders.push_back({std::move(name), lower(attributes)});
         auto next = raw.find('\n', cursor);
         pos = next == std::string::npos ? raw.size() : next + 1;
     }
-    return folders;
+    return result;
 }
 inline std::string fetchMessage(const Config& config, std::uint64_t uid) {
     auto id = std::to_string(uid);

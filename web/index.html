@@ -53,11 +53,20 @@
 
     .folders { flex: 1; overflow-y: auto; padding: 2px 0 8px; }
     .folders-group { display: flex; flex-direction: column; gap: 2px; }
-    .subfolders { display: none; margin: 2px 0 4px 22px; padding-left: 8px; border-left: 1px solid rgba(255,255,255,.14); }
-    .subfolders.open { display: flex; flex-direction: column; gap: 1px; }
-    .subfolders .nav-row { font-size: 13px; padding: 8px 10px; color: #bfd0e6; }
-    .subfolders .nav-row svg { width: 17px; height: 17px; flex-basis: 17px; }
-    .subfolders .nav-row.active { color: #fff; }
+    .subfolders { display: none; margin: 1px 0 4px; flex-direction: column; gap: 1px; }
+    .subfolders.open { display: flex; }
+    .tree-row { display: flex; align-items: center; }
+    .tree-row .nav-row { flex: 1; min-width: 0; font-size: 13px; padding: 7px 8px; color: #bfd0e6; gap: 6px; }
+    .tree-row .nav-row .nav-icon { width: 20px; flex: 0 0 20px; }
+    .tree-row .nav-row svg { width: 15px; height: 15px; flex-basis: 15px; }
+    .tree-row .nav-row.active { color: #fff; }
+    .tree-children { display: none; flex-direction: column; gap: 1px; }
+    .tree-children.open { display: flex; }
+    .tree-toggle { width: 20px; flex: 0 0 20px; align-self: stretch; border: 0; background: transparent; color: #8ea6c4; padding: 0; display: flex; align-items: center; justify-content: center; border-radius: 5px; }
+    .tree-toggle:hover { color: #fff; background: rgba(255,255,255,.08); }
+    .tree-toggle svg { width: 13px; height: 13px; flex-basis: 13px; transition: transform .16s ease; }
+    .tree-toggle.open svg { transform: rotate(90deg); }
+    .tree-toggle.leaf { visibility: hidden; pointer-events: none; }
     .sidebar.collapsed .subfolders { display: none !important; }
     .caret { width: 15px; height: 15px; flex: 0 0 15px; transition: transform .16s ease; color: #9db2cf; }
     .my-folders.open .caret { transform: rotate(90deg); }
@@ -215,6 +224,7 @@
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
 let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
+let folderDelimiter = '/', closedFolders = new Set(), folderAccount = null;
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
 let sessionRemoteImages = false;
@@ -285,6 +295,7 @@ function applyStaticTexts() {
 }
 function rerenderUI() {
   applyStaticTexts();
+  $('folderTitle').textContent = folderLabel(activeFolder);
   accountBoxSignature = ''; listSignature = '';
   buildSidebar();
   updateAccount();
@@ -339,6 +350,7 @@ const icon = {
   sent: '<svg viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2 15 22l-4-9-9-4 20-7z"/></svg>',
   draft: '<svg viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z"/></svg>',
   trash: '<svg viewBox="0 0 24 24"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M6 6l1 14h10l1-14"/><path d="M10 11v6M14 11v6"/></svg>',
+  junk: '<svg viewBox="0 0 24 24"><path d="M12 3 2.7 19.5h18.6L12 3z"/><path d="M12 9.5V14"/><path d="M12 17h.01"/></svg>',
   folder: '<svg viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>',
   caret: '<svg class="caret" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>',
   down: '<svg class="caret" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg>',
@@ -453,38 +465,151 @@ function updateAccount() {
   $('accountStatus').textContent = state && state.configured
     ? t('statusTemplate', {
         account: acc ? (acc.account || sectionName(acc)) : state.account,
-        mailbox: activeFolder,
+        mailbox: folderLabel(activeFolder),
         interval: acc ? (acc.refresh_interval ?? state.refresh_interval) : state.refresh_interval,
         status: state.refreshing ? t('refreshing') : (state.last_success ? t('lastSuccess', {time: state.last_success}) : t('waitingFirst'))
       })
     : t('unconfiguredStatus');
 }
 let collapsed = false;
+/* IMAP 文件夹名使用 modified UTF-7，仅解码用于显示；请求与配置仍使用服务器原始名称 */
+function decodeImapUtf7(value) {
+  if (!value || value.indexOf('&') < 0) return value;
+  return value.replace(/&([^-]*)-/g, (match, body) => {
+    if (!body) return '&';
+    try {
+      const b64 = body.replace(/,/g, '/');
+      const binary = atob(b64 + '='.repeat((4 - b64.length % 4) % 4));
+      let text = '';
+      for (let i = 0; i + 1 < binary.length; i += 2) text += String.fromCharCode((binary.charCodeAt(i) << 8) | binary.charCodeAt(i + 1));
+      return text;
+    } catch (_) { return match; }
+  });
+}
+function splitFolderName(name) {
+  const decoded = decodeImapUtf7(name || '');
+  return folderDelimiter ? decoded.split(folderDelimiter).filter(Boolean) : [decoded];
+}
+function folderFullLabel(name) { return splitFolderName(name).join(' / '); }
 const specialFolders = [
-  {pattern: /^(INBOX|收件箱)$/i, icon: 'inbox', key: 'inbox'},
-  {pattern: /(^|[./])(Sent|Sent Items|Sent Messages|已发送|发件箱)$/i, icon: 'sent', key: 'sent'},
-  {pattern: /(^|[./])(Drafts|Draft|草稿箱?)$/i, icon: 'draft', key: 'draft'},
-  {pattern: /(^|[./])(Trash|Deleted|Deleted Items|垃圾箱|已删除)$/i, icon: 'trash', key: 'trash'}
+  {key: 'inbox', icon: 'inbox', attr: '\\inbox', names: [/^INBOX$/i]},
+  {key: 'sent', icon: 'sent', attr: '\\sent', names: [/^(Sent|Sent Items|Sent Messages|Sent Mail|已发送|已发送邮件|发件箱)$/i]},
+  {key: 'draft', icon: 'draft', attr: '\\drafts', names: [/^(Drafts?|草稿箱?)$/i]},
+  {key: 'trash', icon: 'trash', attr: '\\trash', names: [/^(Trash|Deleted|Deleted Items|Deleted Messages|Bin|已删除|已删除邮件|垃圾箱)$/i]},
+  {key: 'junk', icon: 'junk', attr: '\\junk', names: [/^(Junk|Junk Email|Junk E-mail|Spam|Bulk Mail|垃圾邮件|广告邮件)$/i]}
 ];
-function specialFor(name) { return specialFolders.find(entry => entry.pattern.test(name)); }
+function hasFolderAttribute(attributes, attribute) {
+  return new RegExp('(^|[\\s(])' + attribute + '($|[\\s)])', 'i').test(attributes || '');
+}
+function specialByAttribute(attributes) {
+  return specialFolders.find(entry => hasFolderAttribute(attributes, entry.attr)) || null;
+}
+function specialByName(name) {
+  const decoded = decodeImapUtf7(name || '');
+  const parts = folderDelimiter ? decoded.split(folderDelimiter).filter(Boolean) : [decoded];
+  if (!parts.length) return null;
+  // 名称回退只用于顶层文件夹、Gmail 的 [Gmail] 容器或 Courier 风格的 INBOX.* 子目录，
+  // 避免把 Work/Sent 之类自定义子目录当作系统文件夹。
+  if (parts.length > 1 && !/^(?:\[(?:gmail|google mail)\]|INBOX)$/i.test(parts.slice(0, -1).join(folderDelimiter).trim())) return null;
+  const leaf = parts[parts.length - 1];
+  const entry = specialFolders.find(item => item.names.some(pattern => pattern.test(leaf))) || null;
+  return entry && entry.key === 'inbox' && parts.length > 1 ? null : entry;
+}
+function specialFor(folder) {
+  if (!folder) return null;
+  return specialByAttribute(folder.attributes) || specialByName(folder.name);
+}
 function folderLabel(name) {
-  const special = specialFor(name);
-  return special ? t(special.key) : name;
+  if (!name) return t('inbox');
+  const info = folderList.find(item => item.name.toLowerCase() === name.toLowerCase());
+  const special = specialFor(info || {name, attributes: ''});
+  return special ? t(special.key) : folderFullLabel(name);
+}
+function classifyFolders() {
+  const selected = new Map(), used = new Set();
+  for (const item of folderList) {
+    const entry = specialByAttribute(item.attributes);
+    if (entry && !selected.has(entry.key)) { selected.set(entry.key, item); used.add(item.name); }
+  }
+  for (const item of folderList) {
+    if (used.has(item.name)) continue;
+    const entry = specialByName(item.name);
+    if (entry && !selected.has(entry.key)) { selected.set(entry.key, item); used.add(item.name); }
+  }
+  return {selected, custom: folderList.filter(item => !used.has(item.name))};
+}
+function buildFolderTree(items) {
+  const root = {children: new Map(), item: null, segment: '', path: ''};
+  for (const item of items) {
+    const segments = folderDelimiter ? item.name.split(folderDelimiter).filter(Boolean) : [item.name];
+    let parent = root, path = [];
+    segments.forEach((segment, index) => {
+      path.push(segment);
+      const rawPath = folderDelimiter ? path.join(folderDelimiter) : item.name;
+      let child = parent.children.get(rawPath);
+      if (!child) { child = {children: new Map(), item: null, segment, path: rawPath}; parent.children.set(rawPath, child); }
+      if (index === segments.length - 1) child.item = item;
+      parent = child;
+    });
+  }
+  return root;
+}
+function toggleFolderNode(path) {
+  if (closedFolders.has(path)) closedFolders.delete(path); else closedFolders.add(path);
+  buildSidebar();
+}
+function renderFolderTree(parentNode, container, depth) {
+  for (const branch of parentNode.children.values()) {
+    const item = branch.item;
+    const selectable = !!item && !/\\noselect/i.test(item.attributes);
+    const hasChildren = branch.children.size > 0;
+    if (!selectable && !hasChildren) continue;
+    const open = hasChildren && !closedFolders.has(branch.path);
+    const row = node('div', 'tree-row');
+    row.style.paddingLeft = (depth * 12) + 'px';
+    if (hasChildren) {
+      const toggle = node('button', 'tree-toggle' + (open ? ' open' : ''));
+      toggle.type = 'button'; toggle.innerHTML = icon.caret;
+      toggle.title = t(open ? 'collapse' : 'expand');
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.setAttribute('aria-expanded', String(open));
+      toggle.addEventListener('click', event => { event.stopPropagation(); toggleFolderNode(branch.path); });
+      row.append(toggle);
+    } else {
+      const spacer = node('span', 'tree-toggle leaf'); spacer.setAttribute('aria-hidden', 'true'); row.append(spacer);
+    }
+    const label = decodeImapUtf7(branch.segment) || branch.segment;
+    const fullLabel = folderFullLabel(item ? item.name : branch.path);
+    const button = navRow('folder', label, fullLabel, {active: selectable && item.name.toLowerCase() === activeFolder.toLowerCase()});
+    if (selectable) {
+      button.dataset.folder = item.name;
+      button.addEventListener('click', () => chooseFolder(button, fullLabel));
+    } else if (hasChildren) {
+      button.title = t(open ? 'collapse' : 'expand') + ' · ' + fullLabel;
+      button.addEventListener('click', () => toggleFolderNode(branch.path));
+    }
+    row.append(button);
+    container.append(row);
+    if (hasChildren && open) {
+      const children = node('div', 'tree-children open');
+      renderFolderTree(branch, children, depth + 1);
+      container.append(children);
+    }
+  }
 }
 function buildSidebar() {
   const folders = $('folders');
   folders.replaceChildren();
   const group = node('div', 'folders-group');
   const hasServerFolders = folderList.length > 0;
-  const specials = hasServerFolders ? folderList.filter(item => specialFor(item.name)) : specialFolders.map(item => ({name: item.key === 'inbox' ? 'INBOX' : item.key}));
-  const custom = hasServerFolders ? folderList.filter(item => !specialFor(item.name) && !/\\noselect/i.test(item.attributes)) : [];
-  const shownSpecials = [];
-  for (const item of specials) {
-    const info = specialFor(item.name);
-    if (!info || shownSpecials.includes(info.key)) continue;
-    shownSpecials.push(info.key);
-    const label = t(info.key);
-    const row = navRow(info.icon, label, item.name, {active: item.name.toLowerCase() === activeFolder.toLowerCase()});
+  let selected = new Map(), custom = [];
+  if (hasServerFolders) ({selected, custom} = classifyFolders());
+  else selected = new Map(specialFolders.map(entry => [entry.key, {name: entry.key === 'inbox' ? 'INBOX' : entry.key, attributes: ''}]));
+  for (const entry of specialFolders) {
+    const item = selected.get(entry.key);
+    if (!item) continue;
+    const label = t(entry.key);
+    const row = navRow(entry.icon, label, folderFullLabel(item.name), {active: item.name.toLowerCase() === activeFolder.toLowerCase()});
     row.dataset.folder = item.name;
     row.addEventListener('click', () => chooseFolder(row, label));
     group.append(row);
@@ -492,16 +617,10 @@ function buildSidebar() {
   const my = navRow('folder', t('myFolders'), t('myFolders'), {caret: true});
   my.classList.add('my-folders');
   my.classList.toggle('open', subfoldersOpen);
-  my.addEventListener('click', () => { subfoldersOpen = !subfoldersOpen; my.classList.toggle('open', subfoldersOpen); $('subfolders').classList.toggle('open', subfoldersOpen); });
+  my.addEventListener('click', () => { subfoldersOpen = !subfoldersOpen; buildSidebar(); });
   group.append(my);
   const subs = node('div', 'subfolders' + (subfoldersOpen ? ' open' : '')); subs.id = 'subfolders';
-  for (const item of custom) {
-    const label = item.name;
-    const row = navRow('folder', label, t('myFolders') + ' / ' + label, {active: label.toLowerCase() === activeFolder.toLowerCase()});
-    row.dataset.folder = label;
-    row.addEventListener('click', () => chooseFolder(row, label));
-    subs.append(row);
-  }
+  if (hasServerFolders) renderFolderTree(buildFolderTree(custom), subs, 0);
   group.append(subs);
   folders.append(group);
 
@@ -522,6 +641,11 @@ function chooseFolder(row, label) {
   document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
   $('folderTitle').textContent = label;
   $('count').textContent = label;
+  const info = folderList.find(item => item.name.toLowerCase() === activeFolder.toLowerCase());
+  if (info && !specialFor(info)) subfoldersOpen = true;
+  const my = document.querySelector('.my-folders');
+  if (my) my.classList.toggle('open', subfoldersOpen);
+  const subs = $('subfolders'); if (subs) subs.classList.toggle('open', subfoldersOpen);
   clearSearch(true);
   updateAccount();
   renderList([]);
@@ -529,10 +653,21 @@ function chooseFolder(row, label) {
   poll();
 }
 async function loadFolders() {
-  try {
-    const data = await api('/api/folders' + sectionQuery());
-    folderList = Array.isArray(data.folders) ? data.folders : [];
-  } catch (_) { folderList = []; }
+  const account = activeSection;
+  let data = null;
+  try { data = await api('/api/folders' + sectionQuery()); } catch (_) {}
+  if (activeSection !== account) return;
+  if (folderAccount !== account) { closedFolders = new Set(); folderAccount = account; }
+  folderDelimiter = data && typeof data.delimiter === 'string' ? data.delimiter : '/';
+  folderList = data && Array.isArray(data.folders) ? data.folders : [];
+  const info = folderList.find(item => item.name.toLowerCase() === activeFolder.toLowerCase());
+  if (info && !specialFor(info) && folderDelimiter) {
+    subfoldersOpen = true;
+    const parts = info.name.split(folderDelimiter);
+    for (let i = 1; i < parts.length; i++) closedFolders.delete(parts.slice(0, i).join(folderDelimiter));
+  }
+  $('folderTitle').textContent = folderLabel(activeFolder);
+  updateAccount();
   buildSidebar();
 }
 function toggleSidebar() {

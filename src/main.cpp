@@ -44,7 +44,7 @@ struct AccountState {
     std::mutex cachesMutex;
     std::map<std::string, std::unique_ptr<MailboxCache>> caches;
     std::mutex foldersMutex;
-    Json foldersCache = Json::array();
+    Json foldersCache = Json::object();
     std::chrono::steady_clock::time_point foldersStamp{};
     std::thread starter;
     std::unique_ptr<IdleWatcher> watcher;
@@ -135,9 +135,9 @@ struct AccountState {
         if (!force && !foldersCache.empty() &&
             std::chrono::steady_clock::now() - foldersStamp < std::chrono::seconds(60)) return foldersCache;
         auto list = fetchFolders(config);
-        Json result = Json::array();
-        for (const auto& folder : list) result.push_back({{"name", folder.name}, {"attributes", folder.attributes}});
-        foldersCache = std::move(result);
+        Json folders = Json::array();
+        for (const auto& folder : list.folders) folders.push_back({{"name", folder.name}, {"attributes", folder.attributes}});
+        foldersCache = {{"delimiter", list.delimiter}, {"folders", std::move(folders)}};
         foldersStamp = std::chrono::steady_clock::now();
         return foldersCache;
     }
@@ -198,7 +198,9 @@ public:
     Json folders(const std::string& section, bool force) {
         auto* state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        return {{"section", state->config.section}, {"folders", state->folders(force)}};
+        auto result = state->folders(force);
+        result["section"] = state->config.section;
+        return result;
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.

@@ -19,14 +19,18 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
     def do_GET(self):
-        if self.path.startswith('/forbidden/'):
+        path = self.path.split('?', 1)[0]
+        if path.startswith('/forbidden/'):
             self.server.forbidden.append(self.path)
             self.send_error(404)
             return
-        if self.path in ('/api/messages', '/test-requests'):
-            data = self.server.forbidden if self.path == '/test-requests' else {
-                'configured': False, 'total': 0, 'max_messages': 50, 'messages': []
-            }
+        if path in ('/api/messages', '/test-requests', '/api/folders'):
+            if path == '/api/folders':
+                data = self.server.folders
+            elif path == '/test-requests':
+                data = self.server.forbidden
+            else:
+                data = {'configured': False, 'total': 0, 'max_messages': 50, 'messages': []}
             body = json.dumps(data).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -97,6 +101,22 @@ def main():
         return 77
     with ThreadingHTTPServer(('127.0.0.1', args.port), PreviewHandler) as server:
         server.forbidden = []
+        # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
+        server.folders = {
+            'section': 'imap', 'delimiter': '/',
+            'folders': [
+                {'name': 'INBOX', 'attributes': '(\\hasnochildren)'},
+                {'name': 'Sent', 'attributes': '(\\hasnochildren \\sent)'},
+                {'name': 'Drafts', 'attributes': '(\\hasnochildren)'},
+                {'name': '&XfJSIJZkkK5O9g-', 'attributes': '(\\hasnochildren \\trash)'},
+                {'name': 'Spam', 'attributes': '(\\hasnochildren)'},
+                {'name': 'Work', 'attributes': '(\\noselect \\haschildren)'},
+                {'name': 'Work/Projects', 'attributes': '(\\hasnochildren)'},
+                {'name': 'Work/Projects/2026', 'attributes': '(\\hasnochildren)'},
+                {'name': 'Work/Projects/&bUuL1Q-', 'attributes': '(\\hasnochildren)'},
+                {'name': 'Work/Sent', 'attributes': '(\\hasnochildren)'}
+            ]
+        }
         url = 'http://127.0.0.1:%d/tests/html_preview.html' % server.server_port
         if args.serve:
             print(url, flush=True)
