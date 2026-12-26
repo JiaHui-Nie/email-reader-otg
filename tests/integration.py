@@ -82,6 +82,7 @@ class MailState:
         self.search_delay = 0.0
         self.logins = 0
         self.force_disconnect = False
+        self.delete_after_search = False
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -130,6 +131,10 @@ class MockImap(socketserver.StreamRequestHandler):
                         state.searches += 1
                         ids = sorted(state.messages)
                     self.send('* SEARCH' + ''.join(' ' + str(uid) for uid in ids) + '\r\n' + tag + ' OK SEARCH completed\r\n')
+                    with state.lock:
+                        if state.delete_after_search:
+                            state.messages.clear()
+                            state.delete_after_search = False
                 elif upper.startswith('UID FETCH '):
                     fields = command.split(' ', 3)
                     wanted = {int(uid) for uid in fields[2].split(',')}
@@ -442,6 +447,15 @@ def run(executable):
                 until(lambda: request(http_port)[1]['last_success'] and not request(http_port)[1]['error'] and request(http_port)[1]['total'] == 0, 'automatic recovery into empty inbox')
                 assert not state.seen
                 print('PASS: login failure, retained list on error, automatic recovery, empty inbox')
+
+                with state.lock:
+                    state.messages[506] = b'From: race@example.test\r\nSubject: race\r\n\r\nbody\r\n'
+                until(lambda: request(http_port)[1]['total'] == 1, 'SEARCH/FETCH race fixture loaded')
+                with state.lock:
+                    state.delete_after_search = True
+                assert request(http_port, '/api/refresh', 'POST')[0] == 202
+                until(lambda: request(http_port)[1]['total'] == 0 and not request(http_port)[1]['error'], 'empty inbox after SEARCH/FETCH race', timeout=10)
+                print('PASS: messages removed between SEARCH and FETCH yield an empty inbox')
             finally:
                 stop(process)
                 if sys.exc_info()[0] is not None:
