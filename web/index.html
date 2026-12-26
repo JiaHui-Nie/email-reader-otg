@@ -187,6 +187,8 @@
         <div class="form-grid">
           <label class="field"><span data-i18n="webPort">网页端口</span><input id="cfgHttpPort" type="text" placeholder="8080"></label>
           <label class="field"><span data-i18n="allowRemote">允许外部访问</span><select id="cfgRemote"><option value="false" data-i18n="remoteNo">否（默认，仅本机）</option><option value="true" data-i18n="yes">是</option></select></label>
+          <label class="field"><span data-i18n="accessPassword">访问密码</span><input id="cfgAccessPassword" type="password" autocomplete="new-password" data-i18n-placeholder="accessPasswordPlaceholder" placeholder="开启外部访问时必填"></label>
+          <label class="field"><span data-i18n="bindAddress">监听地址</span><input id="cfgBind" type="text" data-i18n-placeholder="bindPlaceholder" placeholder="0.0.0.0（仅开启外部访问时生效）"></label>
           <label class="field"><span data-i18n="openBrowser">启动时自动打开浏览器</span><select id="cfgOpenBrowser"><option value="true" data-i18n="yes">是</option><option value="false" data-i18n="no">否</option></select></label>
           <label class="field"><span data-i18n="language">界面语言</span><select id="cfgLanguage"></select></label>
         </div>
@@ -603,7 +605,8 @@ function renderSettingsCard() {
     field(t('mailboxAccount'), 'cfgUsername', acc.account, 'name@example.com', true),
     field(t('password'), 'cfgPassword', '', t('passwordPlaceholder'), true, 'password'),
     selectField(t('security'), 'cfgSecurity', acc.security || 'ssl', [['ssl', t('ssl')], ['starttls', t('starttls')], ['none', t('none')]]),
-    field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder'))
+    field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder')),
+    field(t('mailbox'), 'cfgMailbox', acc.mailbox || 'INBOX', t('mailboxPlaceholder'), true)
   );
   card.append(grid1, node('div', 'card-divider'));
   const grid2 = node('div', 'form-grid');
