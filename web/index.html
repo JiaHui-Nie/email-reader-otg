@@ -872,7 +872,7 @@ function backToList() {
 
 /* 设置界面：从 /api/settings 回填，保存后写入 config.ini 并热更新 */
 let settingsAccounts = [], settingsTab = 'imap', creatingAccount = false;
-let settingsHttp = null, settingsLoaded = false, settingsSaving = false, settingsLoadVersion = 0;
+let settingsHttp = null, settingsLoaded = false, settingsSaving = false, settingsLoadVersion = 0, rebindingSettings = false;
 function defaultHttpSettings() {
   return {port: 8080, allow_remote: false, access_password_set: false, bind: '0.0.0.0', open_browser: true, _password: ''};
 }
@@ -1125,13 +1125,19 @@ async function saveSettings() {
     const newPort = String(result.port ?? currentPort);
     const portChanged = result.listen_changed && newPort !== String(currentPort);
     if (result.listen_changed) {
+      rebindingSettings = true;
       notice(t('noticeApplying'));
-      if (!portChanged) await new Promise(resolve => setTimeout(resolve, 600));
-      const ready = await waitForPort(newPort);
-      if (!ready) { notice(t('noticeRebindFailed')); return; }
-      if (portChanged) {
-        location.replace(location.protocol + '//' + location.hostname + ':' + newPort + location.pathname + location.search + location.hash);
-        return;
+      try {
+        if (!portChanged) await new Promise(resolve => setTimeout(resolve, 600));
+        const ready = await waitForPort(newPort);
+        if (!ready) { notice(t('noticeRebindFailed')); return; }
+        notice('');
+        if (portChanged) {
+          location.replace(location.protocol + '//' + location.hostname + ':' + newPort + location.pathname + location.search + location.hash);
+          return;
+        }
+      } finally {
+        rebindingSettings = false;
       }
     }
     if (result.settings) {
@@ -1204,7 +1210,7 @@ function renderStatus() {
   updateAccount();
   updateListTitle();
   renderRefresh();
-  if (!state) return;
+  if (!state || rebindingSettings) return;
   notice(!state.configured ? t('noticeUnconfigured') : state.error ? t('noticeError', {error: state.error}) : '');
 }
 function sectionQuery() {
