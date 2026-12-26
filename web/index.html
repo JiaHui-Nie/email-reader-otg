@@ -55,9 +55,7 @@
     .folders-group { display: flex; flex-direction: column; gap: 2px; }
     .subfolders { display: flex; flex-direction: column; gap: 1px; margin: 1px 0 4px; }
     .tree-row { display: flex; align-items: center; }
-    .tree-row .nav-row { flex: 1; min-width: 0; font-size: 13px; padding: 7px 8px; color: #bfd0e6; gap: 6px; }
-    .tree-row .nav-row .nav-icon { width: 20px; flex: 0 0 20px; }
-    .tree-row .nav-row svg { width: 15px; height: 15px; flex-basis: 15px; }
+    .tree-row .nav-row { flex: 0 1 auto; min-width: 0; }
     .tree-row .nav-row.active { color: #fff; }
     .tree-children { display: none; flex-direction: column; gap: 1px; }
     .tree-children.open { display: flex; }
@@ -65,7 +63,6 @@
     .tree-toggle:hover { color: #fff; background: rgba(255,255,255,.08); }
     .tree-toggle svg { width: 13px; height: 13px; flex-basis: 13px; transition: transform .16s ease; }
     .tree-toggle.open svg { transform: rotate(90deg); }
-    .tree-toggle.leaf { visibility: hidden; pointer-events: none; }
     .sidebar.collapsed .subfolders { display: none !important; }
     .caret { width: 15px; height: 15px; flex: 0 0 15px; transition: transform .16s ease; color: #9db2cf; }
     .sidebar-bottom { flex: 0 0 auto; border-top: 1px solid rgba(255,255,255,.12); padding-top: 8px; display: flex; flex-direction: column; gap: 2px; }
@@ -743,16 +740,14 @@ function renderFolderTree(parentNode, container, depth) {
     const open = hasChildren && !closedFolders.has(branch.path);
     const row = node('div', 'tree-row');
     row.style.paddingLeft = (depth * 12) + 'px';
+    let toggle = null;
     if (hasChildren) {
-      const toggle = node('button', 'tree-toggle' + (open ? ' open' : ''));
+      toggle = node('button', 'tree-toggle' + (open ? ' open' : ''));
       toggle.type = 'button'; toggle.innerHTML = icon.caret;
       toggle.title = t(open ? 'collapse' : 'expand');
       toggle.setAttribute('aria-label', toggle.title);
       toggle.setAttribute('aria-expanded', String(open));
       toggle.addEventListener('click', event => { event.stopPropagation(); toggleFolderNode(branch.path); });
-      row.append(toggle);
-    } else {
-      const spacer = node('span', 'tree-toggle leaf'); spacer.setAttribute('aria-hidden', 'true'); row.append(spacer);
     }
     const label = decodeImapUtf7(branch.segment) || branch.segment;
     const fullLabel = folderFullLabel(item ? item.name : branch.path);
@@ -765,6 +760,7 @@ function renderFolderTree(parentNode, container, depth) {
       button.addEventListener('click', () => toggleFolderNode(branch.path));
     }
     row.append(button);
+    if (toggle) row.append(toggle);
     container.append(row);
     if (hasChildren && open) {
       const children = node('div', 'tree-children open');

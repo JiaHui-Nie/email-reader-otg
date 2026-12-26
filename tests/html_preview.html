@@ -304,6 +304,16 @@ appFrame.addEventListener('load', async () => {
     const nestedSentRow = treeRows.find(row => navigate(row) === 'Work/Sent');
     check(projectRow && encodedRow && nestedSentRow && !treeRows.some(row => navigate(row) === 'INBOX'),
       '自定义文件夹保留服务器原始名称用于请求，嵌套的 Sent 不当作系统已发送');
+    const workRow = treeRows.find(row => row.querySelector('.label').textContent === 'Work');
+    const leafRow = encodedRow;
+    check(app.getComputedStyle(workRow.querySelector('.nav-row')).fontSize
+      === app.getComputedStyle(topRows[0]).fontSize
+      && app.getComputedStyle(workRow.querySelector('.nav-row .nav-icon')).width
+      === app.getComputedStyle(topRows[0].querySelector('.nav-icon')).width
+      && workRow.lastElementChild === workRow.querySelector('.tree-toggle')
+      && workRow.firstElementChild === workRow.querySelector('.nav-row')
+      && !leafRow.querySelector('.tree-toggle'),
+      '自定义文件夹沿用特殊文件夹的字号与图标尺寸，展开箭头位于名称右侧，叶子文件夹无箭头');
     projectRow.querySelector('.tree-toggle').click();
     treeRows = Array.from(folderDoc.getElementById('subfolders').querySelectorAll('.tree-row'));
     check(JSON.stringify(treeRows.map(row => row.querySelector('.label').textContent)) === JSON.stringify(['Work', 'Projects', 'Sent']),
@@ -463,6 +473,18 @@ appFrame.addEventListener('load', async () => {
     const readerEl = layoutDoc.getElementById('reader');
     check(Math.abs(sideBox.height - viewHeight) <= 1 && sideBox.top === 0,
       '左侧导航栏与窗口等高，不随长邮件内容变长');
+    const inboxRow = layoutDoc.querySelector('#folders .folders-group > .nav-row[data-folder="INBOX"]');
+    const workTreeRow = Array.from(layoutDoc.querySelectorAll('#subfolders .tree-row'))
+      .find(row => row.querySelector('.label').textContent === 'Work');
+    const workLabelRect = workTreeRow.querySelector('.label').getBoundingClientRect();
+    const workToggleRect = workTreeRow.querySelector('.tree-toggle').getBoundingClientRect();
+    check(Math.abs(workTreeRow.querySelector('.nav-row').getBoundingClientRect().left - inboxRow.getBoundingClientRect().left) <= 0.5
+      && Math.abs(workTreeRow.querySelector('.nav-icon').getBoundingClientRect().left - inboxRow.querySelector('.nav-icon').getBoundingClientRect().left) <= 0.5
+      && Math.abs(workLabelRect.left - inboxRow.querySelector('.label').getBoundingClientRect().left) <= 0.5,
+      '自定义顶层文件夹与特殊文件夹的图标、名称左对齐');
+    check(workToggleRect.left >= workLabelRect.right - 0.5
+      && workToggleRect.right <= layoutDoc.getElementById('sidebar').getBoundingClientRect().right,
+      '展开箭头位于文件夹名称右侧且在侧栏内');
     check(layoutDoc.documentElement.scrollHeight <= viewHeight + 1,
       '页面整体不出现外层滚动条');
     check(app.getComputedStyle(listEl).overflowY === 'auto' && listEl.clientHeight > 0
