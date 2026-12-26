@@ -753,11 +753,13 @@ def run(executable):
 
                 with state.lock:
                     state.noop_drain_size = 150000
+                    drain_body = (b'x' * 998 + b'\r\n') * 1000
                     state.messages[507] = (b'From: drain@example.test\r\nSubject: drain\r\n'
-                                           b'Content-Type: text/plain; charset=utf-8\r\n\r\n' + b'x' * 1000000)
+                                           b'Content-Type: text/plain; charset=utf-8\r\n\r\n' + drain_body)
                 try:
                     status, message = request(http_port, '/api/message/507')
-                    assert status == 200 and len(message['text']) == 1000000, message
+                    assert status == 200 and len(message['text']) == len(drain_body) \
+                        and message['text'].encode('utf-8') == drain_body, message
                 finally:
                     with state.lock:
                         state.noop_drain_size = 0
