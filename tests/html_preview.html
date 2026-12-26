@@ -21,6 +21,14 @@ function check(condition, description) {
   if (!condition) throw new Error(description);
   lines.push('PASS: ' + description);
 }
+async function waitFor(condition, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (condition()) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return false;
+}
 function render(html, parent) {
   return new Promise(resolve => {
     const frame = document.createElement('iframe');
@@ -182,6 +190,41 @@ appFrame.addEventListener('load', async () => {
     check(fidelityAllowed.html.includes('img-src data: http: https:'), '高保真模式仍可按配置放开外链图片');
     check(!app.safeHtml(fidelitySource).includes('cdn.invalid') && !app.safeHtml(fidelitySource).includes('<svg'),
       '默认模式继续保持外链样式、字体、SVG 与条件注释全部清理');
+    // 侧栏：已删除邮件、垃圾邮件单独显示；多级文件夹按服务器分隔符构造成可折叠目录树
+    const folderDoc = app.document;
+    const folderReady = await waitFor(() => {
+      const rows = Array.from(folderDoc.querySelectorAll('#folders .folders-group > .nav-row'));
+      return rows.length === 6 && rows.some(row => row.dataset.folder === '&XfJSIJZkkK5O9g-');
+    });
+    check(folderReady, '侧栏加载服务器文件夹列表');
+    let topRows = Array.from(folderDoc.querySelectorAll('#folders .folders-group > .nav-row'));
+    const topFolders = topRows.filter(row => !row.classList.contains('my-folders')).map(row => row.dataset.folder);
+    check(JSON.stringify(topFolders) === JSON.stringify(['INBOX', 'Sent', 'Drafts', '&XfJSIJZkkK5O9g-', 'Spam']),
+      '已删除邮件与垃圾邮件单独列为顶层入口，不归入我的文件夹');
+    check(topRows[3].querySelector('.label').textContent !== '&XfJSIJZkkK5O9g-'
+      && topRows[4].querySelector('.label').textContent !== 'Spam', '特殊用途属性与名称回退用于识别已删除和垃圾邮件');
+    let sub = folderDoc.getElementById('subfolders');
+    check(sub && !sub.classList.contains('open'), '“我的文件夹”默认折叠');
+    let treeRows = Array.from(sub.querySelectorAll('.tree-row'));
+    const treeLabels = treeRows.map(row => row.querySelector('.nav-row .label').textContent);
+    check(JSON.stringify(treeLabels) === JSON.stringify(['Work', 'Projects', '2026', '测试', 'Sent']),
+      '多级文件夹按服务器分隔符分层显示，modified UTF-7 名称解码为可读文字');
+    check(JSON.stringify(treeRows.map(row => parseInt(row.style.paddingLeft, 10))) === JSON.stringify([0, 12, 24, 24, 12]),
+      '子文件夹逐级缩进');
+    const navigate = row => row.querySelector('.nav-row').dataset.folder;
+    const projectRow = treeRows.find(row => navigate(row) === 'Work/Projects');
+    const encodedRow = treeRows.find(row => navigate(row) === 'Work/Projects/&bUuL1Q-');
+    const nestedSentRow = treeRows.find(row => navigate(row) === 'Work/Sent');
+    check(projectRow && encodedRow && nestedSentRow && !treeRows.some(row => navigate(row) === 'INBOX'),
+      '自定义文件夹保留服务器原始名称用于请求，嵌套的 Sent 不当作系统已发送');
+    projectRow.querySelector('.tree-toggle').click();
+    treeRows = Array.from(folderDoc.getElementById('subfolders').querySelectorAll('.tree-row'));
+    check(JSON.stringify(treeRows.map(row => row.querySelector('.label').textContent)) === JSON.stringify(['Work', 'Projects', 'Sent']),
+      '文件夹树的子级可以折叠');
+    treeRows.find(row => navigate(row) === 'Work/Projects').querySelector('.tree-toggle').click();
+    folderDoc.querySelector('.my-folders').click();
+    sub = folderDoc.getElementById('subfolders');
+    check(sub.classList.contains('open') && sub.querySelectorAll('.tree-row').length === 5, '点击“我的文件夹”展开多级目录树');
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';

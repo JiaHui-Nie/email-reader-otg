@@ -275,10 +275,14 @@ class MockImap(socketserver.StreamRequestHandler):
                     self.send('* FLAGS (\\Seen)\r\n* %d EXISTS\r\n* OK [UIDVALIDITY 42] Stable UIDs\r\n%s OK [READ-WRITE] SELECT completed\r\n' % (count, tag))
                 elif upper.startswith('LIST '):
                     self.send('* LIST (\\HasNoChildren) "/" "INBOX"\r\n'
-                              '* LIST (\\HasNoChildren) "/" "Sent"\r\n'
+                              '* LIST (\\HasNoChildren \\Sent) "/" "Sent"\r\n'
                               '* LIST (\\HasNoChildren) "/" "Drafts"\r\n'
-                              '* LIST (\\HasNoChildren) "/" "Work/Projects"\r\n'
+                              '* LIST (\\HasNoChildren \\Trash) "/" "Trash"\r\n'
+                              '* LIST (\\HasNoChildren \\Junk) "/" "Junk"\r\n'
                               '* LIST (\\Noselect \\HasChildren) "/" "Work"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "Work/Projects"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "Work/Projects/2026"\r\n'
+                              '* LIST (\\HasNoChildren) "/" "&XfJSIJZkkK5O9g-"\r\n'
                               + tag + ' OK LIST completed\r\n')
                 elif upper == 'UID SEARCH ALL':
                     delay = self.server.state.search_delay
@@ -905,6 +909,9 @@ def run(executable):
             state.folder_messages['Work/Projects'] = {
                 901: b'From: boss@example.test\r\nSubject: project plan\r\n\r\nhello\r\n'
             }
+            state.folder_messages['Work/Projects/2026'] = {
+                902: b'From: boss@example.test\r\nSubject: 2026 roadmap\r\n\r\nnext year\r\n'
+            }
         multi_port = unused_port()
         multi_config = temp / 'multi.ini'
         def account_section(name, max_messages, extra=''):
@@ -936,13 +943,20 @@ def run(executable):
                 assert request(multi_port, '/api/messages?section=imap.Missing')[0] == 404
                 assert request(multi_port, '/api/refresh?section=imap.Work', method='POST')[0] == 202
                 code, folders = request(multi_port, '/api/folders?section=imap.Work')
-                assert code == 200 and len(folders['folders']) == 5, folders
-                assert {'INBOX', 'Sent', 'Work/Projects'} <= {f['name'] for f in folders['folders']}, folders
+                assert code == 200 and folders['delimiter'] == '/' and len(folders['folders']) == 9, folders
+                listed = {f['name']: f['attributes'] for f in folders['folders']}
+                assert {'INBOX', 'Sent', 'Work/Projects', 'Work/Projects/2026', '&XfJSIJZkkK5O9g-'} <= set(listed), folders
+                assert '\\trash' in listed['Trash'] and '\\junk' in listed['Junk'] and '\\noselect' in listed['Work'], listed
                 code, work = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects')
                 assert code == 200 and work['mailbox'] == 'Work/Projects', work
                 assert [m['uid'] for m in work['messages']] == ['901'], work
                 code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
                 assert code == 200 and body['subject'] == 'project plan', body
+                code, nested = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects%2F2026')
+                assert code == 200 and nested['mailbox'] == 'Work/Projects/2026', nested
+                assert [m['uid'] for m in nested['messages']] == ['902'], nested
+                code, nested_body = request(multi_port, '/api/message/902?section=imap.Work&mailbox=Work%2FProjects%2F2026')
+                assert code == 200 and nested_body['subject'] == '2026 roadmap', nested_body
                 assert [a['section'] for a in work['accounts']] == ['imap', 'imap.Work']
                 code, found = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects&q=project')
                 assert code == 200 and found['query'] == 'project', found
