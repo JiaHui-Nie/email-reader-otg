@@ -1,13 +1,13 @@
 # 本地邮箱阅读器
 
-C++17 编写的轻量控制台程序，支持 Windows、Linux 和 macOS。直接通过 libcurl 的 IMAP/IMAPS 接口读取收件箱，在本机浏览器查看邮件列表和正文。支持定时刷新、手动刷新、常见中文邮件编码和 HTML 邮件图片。只提供阅读功能，不发送、删除邮件，不修改已读状态。
+C++17 编写的轻量控制台程序，支持 Windows、Linux 和 macOS。直接通过 libcurl 的 IMAP/IMAPS 接口读取收件箱，在本机浏览器查看邮件列表和正文。支持按请求间隔自动刷新、手动刷新、常见中文邮件编码和 HTML 邮件图片。只提供阅读功能，不发送、删除邮件，不修改已读状态。
 
 ## 使用
 
 1. 用记事本打开 **程序同目录的 `config.ini`**，填写 `[imap]` 的 `server`、`username`、`password`。密码通常是邮箱服务商生成的 **IMAP 授权码或应用专用密码**，需要先在邮箱设置中启用 IMAP。
 2. 核对 `port` 和 `security`。通常使用 `port = 993`、`security = ssl`；如果服务商要求 STARTTLS，使用其指定的端口（通常 143）和 `security = starttls`。
 3. Windows 双击 `email.exe`；Linux、macOS 在终端运行 `./email`。控制台会打印日志及 **http://localhost:8080**，默认自动打开浏览器。保持控制台运行。
-4. 点击邮件阅读正文。程序按照 `refresh_interval` 秒自动读取邮箱，也可以点击“刷新收件箱”。按 **Ctrl+C** 停止服务。
+4. 点击邮件阅读正文。程序启动时立即读取一次收件箱；之后网页向程序请求列表时，若距上次刷新已达 `refresh_interval` 秒则自动读取，否则直接返回当前列表。也可以点击“刷新收件箱”绕过间隔立即刷新。按 **Ctrl+C** 停止服务。
 
 填写示例（请用自己的真实信息替换）：
 
@@ -43,7 +43,7 @@ open_browser = true
 | `security` | `ssl`（加密直连）、`starttls`（强制升级加密）；`none` 供本地测试服务器使用 |
 | `mailbox` | 邮件文件夹，默认 `INBOX`；非 ASCII 文件夹名需填写服务器使用的 IMAP 名称 |
 | `proxy` | IMAP 代理，默认空：遵循 `http_proxy` / `https_proxy` / `ALL_PROXY` / `no_proxy` 环境变量；可填代理 URL（如 `http://127.0.0.1:7890`）或 `none` 禁用代理；本机地址始终直连 |
-| `refresh_interval` | 自动刷新间隔，单位秒，1–86400；一次刷新完成后开始计时 |
+| `refresh_interval` | 最小刷新间隔，单位秒，1–86400；网页请求列表时若距上次刷新达到该间隔才读取邮箱，启动时立即刷新一次；手动刷新不受此限制 |
 | `max_messages` | 展示最新多少封邮件，默认 50，范围 1–200 |
 | `max_message_mb` | 单封邮件下载上限，含附件体积，默认 20 MB |
 | `timeout` | 每次 IMAP 请求超时秒数，默认 30；一次刷新通常包含两次请求 |

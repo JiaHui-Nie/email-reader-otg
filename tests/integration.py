@@ -367,9 +367,11 @@ def run(executable):
                 assert status == 200 and message['subject'] == '旧编码邮件' and '这是 GBK 正文。' in message['text'], message
                 print('PASS: automatic refresh and GB2312/GBK decoding')
 
-                base_logins, base_searches = state.logins, state.searches
-                until(lambda: state.searches >= base_searches + 3, 'several automatic refreshes', timeout=12)
-                assert state.logins == base_logins, (base_logins, state.logins)
+                base_searches = state.searches
+                until(lambda: request(http_port)[1] and state.searches >= base_searches + 10, 'many request-driven refreshes', timeout=20)
+                # 4 HTTP worker threads plus the startup thread each log in at
+                # most once, while every refresh issues a SEARCH command.
+                assert state.logins <= 5, state.logins
                 print('PASS: IMAP easy handle reuses the authenticated connection across refreshes')
 
                 malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
@@ -509,14 +511,48 @@ def run(executable):
         with log_path.open('wb') as output:
             process = launch(executable, refresh_config, temp, output)
             try:
-                until(lambda: request(refresh_port)[1].get('refreshing'), 'in-flight refresh')
+                until(lambda: state.searches >= base_searches + 1, 'startup refresh in progress')
                 assert request(refresh_port, '/api/refresh', 'POST')[0] == 202
-                until(lambda: state.searches >= base_searches + 2, 'refresh queued during in-flight refresh', timeout=12)
-                until(lambda: request(refresh_port)[1].get('last_success') and not request(refresh_port)[1].get('refreshing'), 'queued refresh finished')
+                until(lambda: state.searches >= base_searches + 2, 'manual refresh after in-flight refresh', timeout=12)
+                assert request(refresh_port)[1].get('last_success')
             finally:
                 stop(process)
                 state.search_delay = 0.0
-        print('PASS: manual refresh during an in-flight refresh triggers an immediate follow-up')
+        print('PASS: manual refresh during an in-flight refresh still refreshes immediately after')
+
+        driven_port = unused_port()
+        driven_config = temp / 'driven-refresh.ini'
+        write_config(driven_config, imap.server_address[1], driven_port)
+        driven_config.write_text(driven_config.read_text(encoding='utf-8-sig')
+                                 .replace('refresh_interval = 1', 'refresh_interval = 4'), encoding='utf-8')
+        with log_path.open('wb') as output:
+            process = launch(executable, driven_config, temp, output)
+            try:
+                until(lambda: request(driven_port)[1].get('last_success'), 'startup refresh')
+                base_total = request(driven_port)[1]['total']
+                base = state.searches
+                for _ in range(4):
+                    assert request(driven_port)[1]['total'] == base_total
+                assert state.searches == base, (base, state.searches)
+                print('PASS: startup refreshes once; requests below the minimum interval do not refresh')
+
+                with state.lock:
+                    state.messages[608] = b'From: driven@example.test\r\nSubject: driven\r\n\r\nbody\r\n'
+                assert request(driven_port, '/api/refresh', 'POST')[0] == 202
+                data = request(driven_port)[1]
+                assert data['total'] == base_total + 1 and data['messages'][0]['uid'] == '608', data
+                assert state.searches == base + 1, (base, state.searches)
+                with state.lock:
+                    del state.messages[608]
+                print('PASS: manual refresh bypasses the minimum interval')
+
+                until(lambda: request(driven_port)[1]['total'] == base_total and state.searches >= base + 2,
+                      'request-driven refresh after the minimum interval', timeout=10)
+                print('PASS: /api/messages refreshes once the minimum interval has elapsed')
+            finally:
+                stop(process)
+                with state.lock:
+                    state.messages.pop(608, None)
 
         with ProxyServer(('127.0.0.1', 0), ProxyHandler) as proxy:
             proxy.connections = []
