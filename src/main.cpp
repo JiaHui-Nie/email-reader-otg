@@ -1,4 +1,5 @@
 #include <cctype>
+#include <functional>
 #include <random>
 #include <set>
 #include "imap.hpp"
@@ -17,6 +18,7 @@ inline Json itemJson(const MailItem& item) {
 }
 inline Json accountJson(const Config& c) {
     return {{"section", c.section}, {"name", c.name}, {"account", c.username},
+            {"password_set", !c.password.empty()},
             {"mailbox", c.mailbox}, {"server", c.server}, {"port", c.imapPort},
             {"security", c.security}, {"proxy", c.proxy},
             {"refresh_interval", c.refreshSeconds}, {"max_messages", c.maxMessages},
@@ -39,60 +41,80 @@ struct MailboxCache {
     std::string error, lastSuccess, searchQuery, searchError;
 };
 
+inline bool sameAccountConfig(const Config& a, const Config& b) {
+    return a.section == b.section && a.name == b.name && a.server == b.server && a.username == b.username &&
+           a.password == b.password && a.proxy == b.proxy && a.security == b.security && a.mailbox == b.mailbox &&
+           a.imapPort == b.imapPort && a.refreshSeconds == b.refreshSeconds && a.maxMessages == b.maxMessages &&
+           a.maxMessageMb == b.maxMessageMb && a.timeoutSeconds == b.timeoutSeconds &&
+           a.maxAttachmentMb == b.maxAttachmentMb && a.loadRemoteImages == b.loadRemoteImages &&
+           a.idle == b.idle && a.highFidelity == b.highFidelity;
+}
+
 struct AccountState {
-    const AppConfig* app = nullptr;
+    using Redactor = std::function<std::string(const std::string&)>;
+    Redactor redact;
+    mutable std::mutex configMutex;
     Config config;
     std::mutex cachesMutex;
-    std::map<std::string, std::unique_ptr<MailboxCache>> caches;
+    std::map<std::string, std::shared_ptr<MailboxCache>> caches;
     std::mutex foldersMutex;
     Json foldersCache = Json::object();
     std::chrono::steady_clock::time_point foldersStamp{};
-    std::thread starter;
+    std::uint64_t foldersGeneration = 0;
+    std::mutex jobsMutex;
+    std::condition_variable jobsDone;
+    int activeJobs = 0;
+    bool stopping = false;
+    std::mutex watcherMutex;
     std::unique_ptr<IdleWatcher> watcher;
 
-    explicit AccountState(const AppConfig& owner, Config c) : app(&owner), config(std::move(c)) {
+    AccountState(Redactor redactor, Config c) : redact(std::move(redactor)), config(std::move(c)) {
         cacheFor(config.mailbox);
     }
     ~AccountState() { stop(); }
     AccountState(const AccountState&) = delete;
     AccountState& operator=(const AccountState&) = delete;
 
-    MailboxCache* cacheFor(const std::string& mailbox) {
+    Config configSnapshot() const {
+        std::lock_guard<std::mutex> lock(configMutex);
+        return config;
+    }
+    std::shared_ptr<MailboxCache> cacheFor(const std::string& mailbox) {
         auto key = lower(mailbox);
         std::lock_guard<std::mutex> lock(cachesMutex);
         auto& slot = caches[key];
-        if (!slot) slot = std::make_unique<MailboxCache>();
-        return slot.get();
+        if (!slot) slot = std::make_shared<MailboxCache>();
+        return slot;
     }
     Config scopedConfig(const std::string& mailbox) const {
-        Config copy = config;
+        Config copy = configSnapshot();
         copy.mailbox = mailbox;
         return copy;
     }
 
     void performRefresh(const std::string& mailbox, bool force) {
-        auto* cache = cacheFor(mailbox);
-        auto scoped = scopedConfig(mailbox);
+        auto cfg = scopedConfig(mailbox);
+        auto cache = cacheFor(mailbox);
         std::lock_guard<std::mutex> serialize(cache->refreshMutex);
         auto stale = cache->stale.exchange(false);
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
             // An IMAP IDLE push marks the mailbox stale and refreshes at once,
             // even when the configured interval has not elapsed yet.
-            if (!force && !stale && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
+            if (!force && !stale && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(cfg.refreshSeconds)) return;
             cache->refreshing = true;
         }
         auto began = std::chrono::steady_clock::now();
         Inbox fresh;
         std::string failure;
         try {
-            log("INFO", "Refreshing " + config.section + " / " + mailbox + " at " + config.server + ':' + std::to_string(config.imapPort));
-            fresh = fetchInbox(scoped);
+            log("INFO", "Refreshing " + cfg.section + " / " + mailbox + " at " + cfg.server + ':' + std::to_string(cfg.imapPort));
+            fresh = fetchInbox(cfg);
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
-            log("INFO", config.section + " / " + mailbox + " refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
+            log("INFO", cfg.section + " / " + mailbox + " refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
         } catch (const std::exception& e) {
-            failure = app->redactAll(e.what());
-            log("ERROR", config.section + " / " + mailbox + ": " + failure);
+            failure = redact(e.what());
+            log("ERROR", cfg.section + " / " + mailbox + ": " + failure);
         }
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
@@ -104,9 +126,31 @@ struct AccountState {
             cache->lastRefresh = std::chrono::steady_clock::now();
         }
     }
+    // Runs one refresh on a detached worker whose lifetime is tracked by activeJobs,
+    // so hot config updates never block on a slow or unreachable server.
+    void spawnRefresh() {
+        auto cfg = configSnapshot();
+        if (!cfg.ready()) return;
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex);
+            if (stopping) return;
+            ++activeJobs;
+        }
+        auto mailbox = cfg.mailbox;
+        std::thread([this, mailbox] {
+            struct Finish {
+                AccountState* self;
+                ~Finish() {
+                    std::lock_guard<std::mutex> lock(self->jobsMutex);
+                    if (--self->activeJobs == 0) self->jobsDone.notify_all();
+                }
+            } finish{this};
+            try { performRefresh(mailbox, true); } catch (...) {}
+        }).detach();
+    }
     std::pair<Inbox, std::string> search(const std::string& mailbox, const std::string& query) {
-        auto* cache = cacheFor(mailbox);
-        auto scoped = scopedConfig(mailbox);
+        auto cfg = scopedConfig(mailbox);
+        auto cache = cacheFor(mailbox);
         std::lock_guard<std::mutex> serialize(cache->searchMutex);
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
@@ -116,10 +160,10 @@ struct AccountState {
         Inbox found;
         std::string failure;
         try {
-            found = fetchSearch(scoped, query);
+            found = fetchSearch(cfg, query);
         } catch (const std::exception& e) {
-            failure = app->redactAll(e.what());
-            log("ERROR", config.section + " / " + mailbox + " search: " + failure);
+            failure = redact(e.what());
+            log("ERROR", cfg.section + " / " + mailbox + " search: " + failure);
         }
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
@@ -132,93 +176,206 @@ struct AccountState {
         return {std::move(found), std::move(failure)};
     }
     Json folders(bool force) {
-        std::lock_guard<std::mutex> lock(foldersMutex);
-        if (!force && !foldersCache.empty() &&
-            std::chrono::steady_clock::now() - foldersStamp < std::chrono::seconds(60)) return foldersCache;
-        auto list = fetchFolders(config);
+        std::uint64_t generation;
+        {
+            std::lock_guard<std::mutex> lock(foldersMutex);
+            if (!force && !foldersCache.empty() &&
+                std::chrono::steady_clock::now() - foldersStamp < std::chrono::seconds(60)) return foldersCache;
+            generation = foldersGeneration;
+        }
+        auto list = fetchFolders(configSnapshot());
         Json folders = Json::array();
         for (const auto& folder : list.folders) folders.push_back({{"name", folder.name}, {"attributes", folder.attributes}});
-        foldersCache = {{"delimiter", list.delimiter}, {"folders", std::move(folders)}};
-        foldersStamp = std::chrono::steady_clock::now();
-        return foldersCache;
+        Json result = {{"delimiter", list.delimiter}, {"folders", std::move(folders)}};
+        {
+            std::lock_guard<std::mutex> lock(foldersMutex);
+            if (generation == foldersGeneration) {
+                foldersCache = result;
+                foldersStamp = std::chrono::steady_clock::now();
+                return foldersCache;
+            }
+        }
+        return result;
+    }
+    void stopWatcher() {
+        std::unique_ptr<IdleWatcher> old;
+        {
+            std::lock_guard<std::mutex> lock(watcherMutex);
+            old = std::move(watcher);
+        }
+        if (old) old->stop();
+    }
+    void replaceWatcher(const Config& cfg) {
+        stopWatcher();
+        if (!cfg.idle || !cfg.ready()) return;
+        auto fresh = std::make_unique<IdleWatcher>(cfg, [this] {
+            cacheFor(configSnapshot().mailbox)->stale = true;
+        });
+        {
+            std::lock_guard<std::mutex> lock(watcherMutex);
+            watcher = std::move(fresh);
+        }
+        watcher->start();
     }
     void start() {
-        if (!config.ready()) return;
-        auto* cache = cacheFor(config.mailbox);
+        auto cfg = configSnapshot();
+        if (!cfg.ready()) return;
         {
-            std::lock_guard<std::mutex> lock(cache->mutex);
-            cache->refreshing = true;
-            cache->lastRefresh = std::chrono::steady_clock::now();
+            std::lock_guard<std::mutex> lock(jobsMutex);
+            if (stopping) return;
         }
-        starter = std::thread([this] { performRefresh(config.mailbox, true); });
-        if (config.idle) {
-            watcher = std::make_unique<IdleWatcher>(config, [this] { cacheFor(config.mailbox)->stale = true; });
-            watcher->start();
-        }
+        spawnRefresh();
+        replaceWatcher(cfg);
     }
     void stop() {
-        if (watcher) watcher->stop();
-        if (starter.joinable()) starter.join();
+        {
+            std::lock_guard<std::mutex> lock(jobsMutex);
+            stopping = true;
+        }
+        stopWatcher();
+        std::unique_lock<std::mutex> lock(jobsMutex);
+        jobsDone.wait(lock, [&] { return activeJobs == 0; });
+    }
+    // Applies an edited account without restarting: connection changes drop
+    // cached mail and refetch in the background, while display-only options
+    // take effect on the next request.
+    void applyConfig(Config next) {
+        auto old = configSnapshot();
+        if (sameAccountConfig(old, next)) return;
+        {
+            std::lock_guard<std::mutex> lock(configMutex);
+            config = next;
+        }
+        bool connectionChanged = old.server != next.server || old.imapPort != next.imapPort ||
+            old.username != next.username || old.password != next.password || old.security != next.security ||
+            old.proxy != next.proxy || old.mailbox != next.mailbox || old.maxMessages != next.maxMessages;
+        if (connectionChanged) {
+            {
+                std::lock_guard<std::mutex> lock(cachesMutex);
+                caches.clear();
+            }
+            {
+                std::lock_guard<std::mutex> lock(foldersMutex);
+                foldersCache = Json::object();
+                foldersStamp = {};
+                ++foldersGeneration;
+            }
+        }
+        bool watcherChanged = connectionChanged || old.idle != next.idle || old.timeoutSeconds != next.timeoutSeconds;
+        if (watcherChanged) replaceWatcher(next);
+        if (next.ready() && (connectionChanged || !old.ready())) spawnRefresh();
     }
 };
 
 class MailService {
-    AppConfig app_;
-    std::vector<std::unique_ptr<AccountState>> states_;
+    mutable std::mutex appMutex;
+    std::shared_ptr<const AppConfig> app_;
+    mutable std::mutex statesMutex;
+    std::vector<std::shared_ptr<AccountState>> states_;
 
-    AccountState* find(const std::string& section) const {
+    std::string redactText(const std::string& text) const {
+        std::lock_guard<std::mutex> lock(appMutex);
+        return app_->redactAll(text);
+    }
+    std::shared_ptr<AccountState> makeState(const Config& account) {
+        return std::make_shared<AccountState>([this](const std::string& text) { return redactText(text); }, account);
+    }
+    std::shared_ptr<AccountState> find(const std::string& section) const {
         auto target = lower(section);
-        for (const auto& state : states_)
-            if (lower(state->config.section) == target) return state.get();
+        std::lock_guard<std::mutex> lock(statesMutex);
+        for (const auto& state : states_) {
+            if (lower(state->configSnapshot().section) == target) return state;
+        }
         return nullptr;
     }
+    std::vector<std::shared_ptr<AccountState>> statesSnapshot() const {
+        std::lock_guard<std::mutex> lock(statesMutex);
+        return states_;
+    }
 public:
-    explicit MailService(AppConfig config) : app_(std::move(config)) {
-        for (const auto& account : app_.accounts)
-            states_.push_back(std::make_unique<AccountState>(app_, account));
+    explicit MailService(AppConfig config) {
+        auto initial = std::make_shared<const AppConfig>(std::move(config));
+        for (const auto& account : initial->accounts) states_.push_back(makeState(account));
+        app_ = std::move(initial);
     }
     ~MailService() { stop(); }
-    void start() { for (const auto& state : states_) state->start(); }
-    void stop() { for (const auto& state : states_) state->stop(); }
+    void start() { for (const auto& state : statesSnapshot()) state->start(); }
+    void stop() { for (const auto& state : statesSnapshot()) state->stop(); }
+    std::string redact(const std::string& text) const { return redactText(text); }
+    void apply(AppConfig next) {
+        auto nextApp = std::make_shared<const AppConfig>(std::move(next));
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            app_ = nextApp;
+        }
+        std::vector<std::shared_ptr<AccountState>> toStart, toStop, updated;
+        {
+            std::lock_guard<std::mutex> lock(statesMutex);
+            for (const auto& account : nextApp->accounts) {
+                std::shared_ptr<AccountState> existing;
+                for (const auto& state : states_) {
+                    if (lower(state->configSnapshot().section) == lower(account.section)) { existing = state; break; }
+                }
+                if (existing) {
+                    existing->applyConfig(account);
+                    updated.push_back(existing);
+                } else {
+                    auto created = makeState(account);
+                    updated.push_back(created);
+                    toStart.push_back(created);
+                }
+            }
+            for (const auto& state : states_) {
+                if (std::find(updated.begin(), updated.end(), state) == updated.end()) toStop.push_back(state);
+            }
+            states_ = std::move(updated);
+        }
+        for (const auto& state : toStop) state->stop();
+        for (const auto& state : toStart) state->start();
+    }
     bool has(const std::string& section) const { return find(section) != nullptr; }
     bool requestRefresh(const std::string& section, const std::string& mailbox) {
         if (section.empty()) {
             bool any = false;
-            for (const auto& state : states_) if (state->config.ready()) {
-                state->performRefresh(mailbox.empty() ? state->config.mailbox : mailbox, true);
+            for (const auto& state : statesSnapshot()) {
+                auto cfg = state->configSnapshot();
+                if (!cfg.ready()) continue;
+                state->performRefresh(mailbox.empty() ? cfg.mailbox : mailbox, true);
                 any = true;
             }
             return any;
         }
-        auto* state = find(section);
+        auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        if (!state->config.ready()) return false;
-        state->performRefresh(mailbox.empty() ? state->config.mailbox : mailbox, true);
+        auto cfg = state->configSnapshot();
+        if (!cfg.ready()) return false;
+        state->performRefresh(mailbox.empty() ? cfg.mailbox : mailbox, true);
         return true;
     }
     Json folders(const std::string& section, bool force) {
-        auto* state = find(section);
+        auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto result = state->folders(force);
-        result["section"] = state->config.section;
+        result["section"] = state->configSnapshot().section;
         return result;
     }
     // Called only by GET /api/messages: refresh when the elapsed time since
     // the last refresh reaches refresh_interval, otherwise return the cache.
     Json snapshot(const std::string& section, const std::string& mailbox, const std::string& query) {
-        auto* state = find(section);
+        auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        auto target = mailbox.empty() ? state->config.mailbox : mailbox;
-        auto* cache = state->cacheFor(target);
-        if (state->config.ready()) state->performRefresh(target, false);
+        auto cfg = state->configSnapshot();
+        auto target = mailbox.empty() ? cfg.mailbox : mailbox;
+        if (cfg.ready()) state->performRefresh(target, false);
+        auto cache = state->cacheFor(target);
         Inbox view;
         std::string searchError;
-        if (!query.empty() && state->config.ready()) {
+        if (!query.empty() && cfg.ready()) {
             auto result = state->search(target, query);
             view = std::move(result.first);
             searchError = std::move(result.second);
         }
-        bool refreshing, configured = state->config.ready();
+        bool refreshing, configured = cfg.ready();
         std::string lastSuccess, error;
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
@@ -230,18 +387,35 @@ public:
         auto items = Json::array();
         for (const auto& item : view.items) items.push_back(itemJson(item));
         auto accounts = Json::array();
-        for (const auto& account : app_.accounts) accounts.push_back(accountJson(account));
-        return {{"configured", configured}, {"account", state->config.username},
-                {"section", state->config.section}, {"mailbox", target}, {"query", query},
-                {"refresh_interval", state->config.refreshSeconds}, {"max_messages", state->config.maxMessages},
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            for (const auto& account : app_->accounts) accounts.push_back(accountJson(account));
+        }
+        return {{"configured", configured}, {"account", cfg.username},
+                {"section", cfg.section}, {"mailbox", target}, {"query", query},
+                {"refresh_interval", cfg.refreshSeconds}, {"max_messages", cfg.maxMessages},
                 {"refreshing", refreshing}, {"last_success", lastSuccess}, {"error", error},
                 {"total", view.total}, {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
+    Json settings() const {
+        Json http, accounts = Json::array();
+        {
+            std::lock_guard<std::mutex> lock(appMutex);
+            const auto& cfg = *app_;
+            http = {{"port", cfg.httpPort}, {"allow_remote", cfg.allowRemote},
+                    {"access_password_set", !cfg.accessPassword.empty()},
+                    {"bind", cfg.bindAddress}, {"open_browser", cfg.openBrowser}};
+            for (const auto& account : cfg.accounts) accounts.push_back(accountJson(account));
+        }
+        return {{"http", http}, {"accounts", accounts}};
+    }
     Json message(const std::string& section, const std::string& mailbox, std::uint64_t uid) const {
-        auto* state = find(section);
+        auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
-        auto scoped = state->scopedConfig(mailbox.empty() ? state->config.mailbox : mailbox);
+        auto cfg = state->configSnapshot();
+        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto scoped = cfg;
+        scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
         log("INFO", "Reading message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
         auto parts = fetchBodyStructure(scoped, uid);
         if (parts.empty()) throw std::runtime_error("Message has no readable body parts");
@@ -285,10 +459,12 @@ public:
         std::string filename, contentType, data;
     };
     Attachment attachment(const std::string& section, const std::string& mailbox, std::uint64_t uid, const std::string& partId) const {
-        auto* state = find(section);
+        auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
-        if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
-        auto scoped = state->scopedConfig(mailbox.empty() ? state->config.mailbox : mailbox);
+        auto cfg = state->configSnapshot();
+        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto scoped = cfg;
+        scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
         auto parts = fetchBodyStructure(scoped, uid);
         auto found = std::find_if(parts.begin(), parts.end(), [&](const MimePart& part) {
             return part.attachment && part.section == partId;
@@ -305,6 +481,20 @@ public:
             ? found->mediaType : "application/octet-stream";
         result.data = decodeTransferEncoding(fetchAttachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
         return result;
+    }
+};
+
+struct LiveConfig {
+    mutable std::mutex mutex;
+    AppConfig value;
+    explicit LiveConfig(AppConfig config) : value(std::move(config)) {}
+    AppConfig snapshot() const {
+        std::lock_guard<std::mutex> lock(mutex);
+        return value;
+    }
+    void store(AppConfig next) {
+        std::lock_guard<std::mutex> lock(mutex);
+        value = std::move(next);
     }
 };
 
@@ -375,7 +565,44 @@ struct SessionStore {
             return constantTimeEquals(known, token);
         }), tokens.end());
     }
+    void revokeAll() {
+        std::lock_guard<std::mutex> lock(mutex);
+        tokens.clear();
+    }
 };
+
+inline bool remoteHostValid(int port, const std::string& host) {
+    // With remote access enabled any LAN address or hostname may be used in
+    // Host, but it must carry the configured port to block DNS rebinding.
+    std::string name = host;
+    if (port != 80) {
+        auto expected = ':' + std::to_string(port);
+        if (name.size() <= expected.size() || name.compare(name.size() - expected.size(), expected.size(), expected) != 0) return false;
+        name.resize(name.size() - expected.size());
+    }
+    return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-:[]") == std::string::npos;
+}
+
+inline bool validAccountSection(const std::string& section) {
+    auto low = lower(section);
+    if (low == "imap") return true;
+    if (low.size() < 6 || low.compare(0, 4, "imap") != 0) return false;
+    char separator = low[4];
+    if (separator != '.' && separator != '_' && separator != '-') return false;
+    for (std::size_t i = 5; i < section.size(); ++i) {
+        auto c = static_cast<unsigned char>(section[i]);
+        if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+inline bool jsonScalarText(const Json& value, std::string& out) {
+    if (value.is_string()) { out = value.get<std::string>(); return true; }
+    if (value.is_boolean()) { out = value.get<bool>() ? "true" : "false"; return true; }
+    if (value.is_number_integer()) { out = std::to_string(value.get<long long>()); return true; }
+    if (value.is_number_unsigned()) { out = std::to_string(value.get<unsigned long long>()); return true; }
+    return false;
+}
 
 int run(const std::vector<fs::path>& arguments) {
     initializeConsole();
@@ -409,71 +636,51 @@ int run(const std::vector<fs::path>& arguments) {
         log("WARN", "Cannot read i18n manifest: " + config.redactAll(e.what()));
     }
     MailService service(config);
-    httplib::Server server;
-    server.new_task_queue = [] { return new httplib::ThreadPool(4); };
-    server.set_read_timeout(5, 0);
-    server.set_write_timeout(10, 0);
-    server.set_payload_max_length(1024);
-    server.set_default_headers({
-        {"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"},
-        {"Referrer-Policy", "no-referrer"}, {"X-Frame-Options", "DENY"},
-        {"Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data: http: https:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"}
-    });
-    auto suffix = ':' + std::to_string(config.httpPort);
-    auto localhost = "localhost" + suffix;
-    auto loopback = "127.0.0.1" + suffix;
-    auto originSuffix = config.httpPort == 80 ? std::string{} : suffix;
+    LiveConfig live(config);
     SessionStore sessions;
-    auto remoteHostValid = [&](const std::string& host) {
-        // With remote access enabled any LAN address or hostname may be used in
-        // Host, but it must carry the configured port to block DNS rebinding.
-        std::string name = host;
-        if (config.httpPort != 80) {
-            auto expected = ':' + std::to_string(config.httpPort);
-            if (name.size() <= expected.size() || name.compare(name.size() - expected.size(), expected.size(), expected) != 0) return false;
-            name.resize(name.size() - expected.size());
-        }
-        return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-:[]") == std::string::npos;
-    };
+    std::mutex settingsMutex;
+    std::atomic<bool> rebindPending{false};
+
     // Returns true when the request was rejected and the response is already filled.
     auto rejectRequest = [&](const httplib::Request& request, httplib::Response& response) {
+        auto current = live.snapshot();
+        auto port = current.httpPort;
         auto host = lower(request.get_header_value("Host"));
-        if (config.allowRemote) {
-            if (!remoteHostValid(host)) {
+        if (current.allowRemote) {
+            if (!remoteHostValid(port, host)) {
                 respond(response, {{"error", "Invalid Host header"}}, 403);
                 return true;
             }
-        } else if (host != localhost && host != loopback && !(config.httpPort == 80 && (host == "localhost" || host == "127.0.0.1"))) {
-            respond(response, {{"error", "Localhost access only"}}, 403);
-            return true;
+        } else {
+            auto suffix = ':' + std::to_string(port);
+            auto localhost = "localhost" + suffix;
+            auto loopback = "127.0.0.1" + suffix;
+            if (host != localhost && host != loopback && !(port == 80 && (host == "localhost" || host == "127.0.0.1"))) {
+                respond(response, {{"error", "Localhost access only"}}, 403);
+                return true;
+            }
         }
         if (request.method == "POST") {
             auto origin = lower(request.get_header_value("Origin"));
+            auto originSuffix = port == 80 ? std::string{} : ':' + std::to_string(port);
             bool sameOrigin = origin.empty()
                 ? request.get_header_value("Sec-Fetch-Site") != "cross-site"
-                : config.allowRemote ? origin == "http://" + host
-                                     : origin == "http://localhost" + originSuffix || origin == "http://127.0.0.1" + originSuffix;
+                : current.allowRemote ? origin == "http://" + host
+                                      : origin == "http://localhost" + originSuffix || origin == "http://127.0.0.1" + originSuffix;
             if (!sameOrigin || request.get_header_value("Sec-Fetch-Site") == "cross-site") {
                 respond(response, {{"error", "Cross-origin requests are not allowed"}}, 403);
                 return true;
             }
         }
-        // Only static UI assets, translations and the login endpoints are reachable without a session.
-        if (config.allowRemote && starts(request.path, "/api/") && request.path != "/api/login" &&
-            request.path != "/api/session" && !starts(request.path, "/api/i18n/") && !sessions.authorized(request)) {
+        // Only static UI assets, translations, ping and the login endpoints are reachable without a session.
+        if (current.allowRemote && starts(request.path, "/api/") && request.path != "/api/login" &&
+            request.path != "/api/session" && request.path != "/api/ping" &&
+            !starts(request.path, "/api/i18n/") && !sessions.authorized(request)) {
             respond(response, {{"error", "Authentication required"}}, 401);
             return true;
         }
         return false;
     };
-    server.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
-        // Rejecting before the body is read leaves unread bytes in the socket on POST
-        // requests, which makes the server reset the connection instead of replying.
-        // POST handlers run the same checks after httplib has drained the request body.
-        if (request.method == "POST") return httplib::Server::HandlerResponse::Unhandled;
-        return rejectRequest(request, response) ? httplib::Server::HandlerResponse::Handled
-                                                : httplib::Server::HandlerResponse::Unhandled;
-    });
     // Wraps a POST handler so host, origin and session checks run after the body is read.
     auto post = [&](auto handler) {
         return [&, handler](const httplib::Request& request, httplib::Response& response) {
@@ -481,142 +688,327 @@ int run(const std::vector<fs::path>& arguments) {
             handler(request, response);
         };
     };
-    server.Get("/", [&](const httplib::Request&, httplib::Response& response) {
-        response.set_content(page, "text/html; charset=utf-8");
-    });
-    server.Get("/favicon.ico", [](const httplib::Request&, httplib::Response& response) { response.status = 204; });
-    server.Get("/api/session", [&](const httplib::Request& request, httplib::Response& response) {
-        respond(response, {{"auth_required", config.allowRemote}, {"authenticated", !config.allowRemote || sessions.authorized(request)}});
-    });
-    server.Post("/api/login", post([&](const httplib::Request& request, httplib::Response& response) {
-        if (!config.allowRemote) { respond(response, {{"ok", true}}); return; }
-        std::string password;
-        auto body = Json::parse(request.body, nullptr, false);
-        if (body.is_object() && body.contains("password") && body["password"].is_string()) password = body["password"].get<std::string>();
-        std::string token;
-        auto result = sessions.login(password, config.accessPassword, token);
-        if (result == SessionStore::Result::Locked) { respond(response, {{"error", "Too many attempts"}}, 429); return; }
-        if (result != SessionStore::Result::Ok) {
-            log("WARN", "Rejected remote access login attempt");
-            respond(response, {{"error", "Invalid password"}}, 401);
-            return;
-        }
-        log("INFO", "Remote access login succeeded");
-        response.set_header("Set-Cookie", "mail_session=" + token + "; Path=/; HttpOnly; SameSite=Strict");
-        respond(response, {{"ok", true}});
-    }));
-    server.Post("/api/logout", post([&](const httplib::Request& request, httplib::Response& response) {
-        sessions.logout(request);
-        response.set_header("Set-Cookie", "mail_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
-        respond(response, {{"ok", true}});
-    }));
-    server.Get("/api/i18n/manifest", [&](const httplib::Request&, httplib::Response& response) { respond(response, i18nManifest); });
-    server.Get(R"(/api/i18n/([A-Za-z0-9_-]+))", [&](const httplib::Request& request, httplib::Response& response) {
-        auto code = request.matches[1].str();
-        try {
-            if (!i18nCodes.count(code)) { respond(response, {{"error", "Unknown language"}}, 404); return; }
-            respond(response, Json::parse(readFile(i18nDir / (code + ".json"))));
-        } catch (const std::exception& e) {
-            log("ERROR", "Cannot read i18n pack " + code + ": " + config.redactAll(e.what()));
-            respond(response, {{"error", "Cannot read language pack"}}, 500);
-        }
-    });
     auto defaultSection = [&](const httplib::Request& request) {
         auto section = request.get_param_value("section");
-        return section.empty() ? (config.accounts.empty() ? "imap" : config.accounts.front().section) : section;
+        if (!section.empty()) return section;
+        auto current = live.snapshot();
+        return current.accounts.empty() ? std::string("imap") : current.accounts.front().section;
     };
-    server.Get("/api/folders", [&](const httplib::Request& request, httplib::Response& response) {
-        try { respond(response, service.folders(defaultSection(request), request.get_param_value("refresh") == "1")); }
-        catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
-    });
-    server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
-        try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"), request.get_param_value("q"))); }
-        catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
-    });
-    server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
-        try {
-            auto uid = std::stoull(request.matches[1].str());
-            if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
-            respond(response, service.message(defaultSection(request), request.get_param_value("mailbox"), uid));
-        } catch (const std::exception& e) {
-            auto error = config.redactAll(e.what());
-            log("ERROR", error);
-            respond(response, {{"error", error}}, 502);
-        }
-    });
-    server.Get(R"(/api/attachment/([0-9]{1,10})/([0-9]+(?:\.[0-9]+)*))", [&](const httplib::Request& request, httplib::Response& response) {
-        try {
-            auto uid = std::stoull(request.matches[1].str());
-            if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
-            auto file = service.attachment(defaultSection(request), request.get_param_value("mailbox"), uid, request.matches[2].str());
-            auto ascii = file.filename;
-            for (auto& c : ascii) {
-                auto byte = static_cast<unsigned char>(c);
-                if (byte < 0x20 || byte > 0x7e || c == '"' || c == '\\' || c == ';') c = '_';
+    auto applySettingsPayload = [&](const httplib::Request& request, httplib::Response& response) {
+        std::lock_guard<std::mutex> guard(settingsMutex);
+        auto fail = [&](const std::string& error, int status) {
+            respond(response, {{"error", service.redact(error)}}, status);
+        };
+        auto body = Json::parse(request.body, nullptr, false);
+        if (!body.is_object()) { fail("Invalid settings request", 400); return; }
+        std::vector<ConfigUpdate> updates;
+        auto addField = [&](const std::string& section, const Json& obj, const char* jsonKey, const char* configKey, bool keepEmpty) -> bool {
+            if (!obj.contains(jsonKey)) return true;
+            std::string text;
+            if (!jsonScalarText(obj[jsonKey], text)) return false;
+            if (text.find_first_of("\r\n") != std::string::npos || text.find('\0') != std::string::npos) return false;
+            text = trim(text);
+            if (keepEmpty && text.empty()) return true;
+            updates.push_back({section, configKey, std::move(text)});
+            return true;
+        };
+        if (body.contains("http")) {
+            const auto& http = body["http"];
+            if (!http.is_object()) { fail("Invalid http settings", 400); return; }
+            if (!addField("http", http, "port", "port", false) ||
+                !addField("http", http, "allow_remote", "allow_remote", false) ||
+                !addField("http", http, "access_password", "access_password", true) ||
+                !addField("http", http, "bind", "bind", false) ||
+                !addField("http", http, "open_browser", "open_browser", false)) {
+                fail("Invalid http setting value", 400);
+                return;
             }
-            if (ascii.empty()) ascii = "attachment";
-            response.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + urlEncode(file.filename));
-            response.set_content(file.data, file.contentType);
-        } catch (const std::exception& e) {
-            auto error = config.redactAll(e.what());
-            log("ERROR", error);
-            respond(response, {{"error", error}}, 502);
         }
-    });
-    server.Post("/api/refresh", post([&](const httplib::Request& request, httplib::Response& response) {
-        auto section = request.get_param_value("section");
-        try {
-            if (service.requestRefresh(section, request.get_param_value("mailbox"))) respond(response, {{"ok", true}}, 202);
-            else respond(response, {{"error", "Fill in config.ini and restart the application"}}, 503);
-        } catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
-    }));
-    server.set_error_handler([](const httplib::Request&, httplib::Response& response) {
-        if (response.body.empty()) respond(response, {{"error", "Request failed or resource not found"}}, response.status);
-    });
-    server.set_exception_handler([](const httplib::Request&, httplib::Response& response, std::exception_ptr) {
-        respond(response, {{"error", "Internal server error; check the console"}}, 500);
-    });
-    server.set_logger([](const httplib::Request& request, const httplib::Response& response) {
-        if (!starts(request.path, "/api/messages") && request.path != "/favicon.ico")
-            log("HTTP", request.method + ' ' + request.path + " -> " + std::to_string(response.status));
-    });
-    auto bindHost = config.allowRemote ? config.bindAddress : std::string("127.0.0.1");
-    if (!server.bind_to_port(bindHost, config.httpPort)) {
-        if (config.allowRemote)
-            throw std::runtime_error("Cannot listen on " + bindHost + ':' + std::to_string(config.httpPort) + "; the address or port may be in use. Change [http] bind or port in config.ini.");
-        throw std::runtime_error("Cannot listen on localhost:" + std::to_string(config.httpPort) + "; the port may be in use. Change [http] port in config.ini.");
-    }
+        if (body.contains("accounts")) {
+            const auto& accounts = body["accounts"];
+            if (!accounts.is_array()) { fail("Invalid account settings", 400); return; }
+            std::set<std::string> seen;
+            for (const auto& item : accounts) {
+                if (!item.is_object() || !item.contains("section") || !item["section"].is_string()) {
+                    fail("Invalid account settings", 400);
+                    return;
+                }
+                auto section = trim(item["section"].get<std::string>());
+                if (!validAccountSection(section)) { fail("Invalid account section: " + section, 400); return; }
+                if (!seen.insert(lower(section)).second) { fail("Duplicate account section: " + section, 400); return; }
+                bool ok = addField(section, item, "server", "server", false);
+                ok = ok && addField(section, item, "port", "port", false);
+                if (item.contains("account")) ok = ok && addField(section, item, "account", "username", false);
+                else ok = ok && addField(section, item, "username", "username", false);
+                ok = ok && addField(section, item, "password", "password", true);
+                ok = ok && addField(section, item, "security", "security", false);
+                ok = ok && addField(section, item, "proxy", "proxy", false);
+                ok = ok && addField(section, item, "mailbox", "mailbox", false);
+                ok = ok && addField(section, item, "refresh_interval", "refresh_interval", false);
+                ok = ok && addField(section, item, "max_messages", "max_messages", false);
+                ok = ok && addField(section, item, "max_message_mb", "max_message_mb", false);
+                ok = ok && addField(section, item, "max_attachment_mb", "max_attachment_mb", false);
+                ok = ok && addField(section, item, "timeout", "timeout", false);
+                ok = ok && addField(section, item, "load_remote_images", "load_remote_images", false);
+                ok = ok && addField(section, item, "high_fidelity", "high_fidelity", false);
+                ok = ok && addField(section, item, "idle", "idle", false);
+                if (!ok) { fail("Invalid value for " + section, 400); return; }
+            }
+        }
+        std::string original;
+        try { original = readFile(configPath); }
+        catch (const std::exception&) { original = defaultConfigText(); }
+        auto patched = patchConfigText(original, updates);
+        AppConfig next;
+        try { next = parseConfigText(patched); }
+        catch (const std::exception& e) { fail(e.what(), 400); return; }
+        auto previous = live.snapshot();
+        bool changed = patched != original;
+        if (changed) {
+            try { writeConfigText(configPath, patched); }
+            catch (const std::exception& e) { fail(e.what(), 500); return; }
+        }
+        std::string oldBind = previous.allowRemote ? previous.bindAddress : std::string("127.0.0.1");
+        std::string newBind = next.allowRemote ? next.bindAddress : std::string("127.0.0.1");
+        bool listenChanged = oldBind != newBind || previous.httpPort != next.httpPort;
+        bool passwordChanged = previous.accessPassword != next.accessPassword;
+        live.store(next);
+        service.apply(next);
+        if (passwordChanged) sessions.revokeAll();
+        if (listenChanged) rebindPending.store(true);
+        log("INFO", changed ? "Settings saved to " + configPath.u8string() : "Settings saved (no changes)");
+        respond(response, {{"ok", true}, {"listen_changed", listenChanged}, {"port", next.httpPort}, {"settings", service.settings()}});
+    };
+    auto configureServer = [&](httplib::Server& server) {
+        server.new_task_queue = [] { return new httplib::ThreadPool(4); };
+        server.set_read_timeout(5, 0);
+        server.set_write_timeout(10, 0);
+        server.set_payload_max_length(64 * 1024);
+        server.set_default_headers({
+            {"Cache-Control", "no-store"}, {"X-Content-Type-Options", "nosniff"},
+            {"Referrer-Policy", "no-referrer"}, {"X-Frame-Options", "DENY"},
+            {"Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src data: http: https:; connect-src 'self'; frame-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'"}
+        });
+        server.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
+            // Rejecting before the body is read leaves unread bytes in the socket on POST
+            // requests, which makes the server reset the connection instead of replying.
+            // POST handlers run the same checks after httplib has drained the request body.
+            if (request.method == "POST") return httplib::Server::HandlerResponse::Unhandled;
+            return rejectRequest(request, response) ? httplib::Server::HandlerResponse::Handled
+                                                    : httplib::Server::HandlerResponse::Unhandled;
+        });
+        server.Get("/", [&](const httplib::Request&, httplib::Response& response) {
+            response.set_content(page, "text/html; charset=utf-8");
+        });
+        server.Get("/favicon.ico", [](const httplib::Request&, httplib::Response& response) { response.status = 204; });
+        // Tiny image used by the page to wait for a newly bound port after saving HTTP settings.
+        server.Get("/api/ping", [](const httplib::Request&, httplib::Response& response) {
+            static const char gif[] = "GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b";
+            response.set_content(std::string(gif, sizeof(gif) - 1), "image/gif");
+        });
+        server.Get("/api/session", [&](const httplib::Request& request, httplib::Response& response) {
+            auto current = live.snapshot();
+            respond(response, {{"auth_required", current.allowRemote}, {"authenticated", !current.allowRemote || sessions.authorized(request)}});
+        });
+        server.Post("/api/login", post([&](const httplib::Request& request, httplib::Response& response) {
+            auto current = live.snapshot();
+            if (!current.allowRemote) { respond(response, {{"ok", true}}); return; }
+            std::string password;
+            auto body = Json::parse(request.body, nullptr, false);
+            if (body.is_object() && body.contains("password") && body["password"].is_string()) password = body["password"].get<std::string>();
+            std::string token;
+            auto result = sessions.login(password, current.accessPassword, token);
+            if (result == SessionStore::Result::Locked) { respond(response, {{"error", "Too many attempts"}}, 429); return; }
+            if (result != SessionStore::Result::Ok) {
+                log("WARN", "Rejected remote access login attempt");
+                respond(response, {{"error", "Invalid password"}}, 401);
+                return;
+            }
+            log("INFO", "Remote access login succeeded");
+            response.set_header("Set-Cookie", "mail_session=" + token + "; Path=/; HttpOnly; SameSite=Strict");
+            respond(response, {{"ok", true}});
+        }));
+        server.Post("/api/logout", post([&](const httplib::Request& request, httplib::Response& response) {
+            sessions.logout(request);
+            response.set_header("Set-Cookie", "mail_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+            respond(response, {{"ok", true}});
+        }));
+        server.Get("/api/i18n/manifest", [&](const httplib::Request&, httplib::Response& response) { respond(response, i18nManifest); });
+        server.Get(R"(/api/i18n/([A-Za-z0-9_-]+))", [&](const httplib::Request& request, httplib::Response& response) {
+            auto code = request.matches[1].str();
+            try {
+                if (!i18nCodes.count(code)) { respond(response, {{"error", "Unknown language"}}, 404); return; }
+                respond(response, Json::parse(readFile(i18nDir / (code + ".json"))));
+            } catch (const std::exception& e) {
+                log("ERROR", "Cannot read i18n pack " + code + ": " + service.redact(e.what()));
+                respond(response, {{"error", "Cannot read language pack"}}, 500);
+            }
+        });
+        server.Get("/api/settings", [&](const httplib::Request&, httplib::Response& response) {
+            try { respond(response, service.settings()); }
+            catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 500); }
+        });
+        server.Post("/api/settings", post([&](const httplib::Request& request, httplib::Response& response) {
+            applySettingsPayload(request, response);
+        }));
+        server.Get("/api/folders", [&](const httplib::Request& request, httplib::Response& response) {
+            try { respond(response, service.folders(defaultSection(request), request.get_param_value("refresh") == "1")); }
+            catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
+        });
+        server.Get("/api/messages", [&](const httplib::Request& request, httplib::Response& response) {
+            try { respond(response, service.snapshot(defaultSection(request), request.get_param_value("mailbox"), request.get_param_value("q"))); }
+            catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
+        });
+        server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
+            try {
+                auto uid = std::stoull(request.matches[1].str());
+                if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
+                respond(response, service.message(defaultSection(request), request.get_param_value("mailbox"), uid));
+            } catch (const std::exception& e) {
+                auto error = service.redact(e.what());
+                log("ERROR", error);
+                respond(response, {{"error", error}}, 502);
+            }
+        });
+        server.Get(R"(/api/attachment/([0-9]{1,10})/([0-9]+(?:\.[0-9]+)*))", [&](const httplib::Request& request, httplib::Response& response) {
+            try {
+                auto uid = std::stoull(request.matches[1].str());
+                if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
+                auto file = service.attachment(defaultSection(request), request.get_param_value("mailbox"), uid, request.matches[2].str());
+                auto ascii = file.filename;
+                for (auto& c : ascii) {
+                    auto byte = static_cast<unsigned char>(c);
+                    if (byte < 0x20 || byte > 0x7e || c == '"' || c == '\\' || c == ';') c = '_';
+                }
+                if (ascii.empty()) ascii = "attachment";
+                response.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + urlEncode(file.filename));
+                response.set_content(file.data, file.contentType);
+            } catch (const std::exception& e) {
+                auto error = service.redact(e.what());
+                log("ERROR", error);
+                respond(response, {{"error", error}}, 502);
+            }
+        });
+        server.Post("/api/refresh", post([&](const httplib::Request& request, httplib::Response& response) {
+            auto section = request.get_param_value("section");
+            try {
+                if (service.requestRefresh(section, request.get_param_value("mailbox"))) respond(response, {{"ok", true}}, 202);
+                else respond(response, {{"error", "Configure the IMAP account first"}}, 503);
+            } catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
+        }));
+        server.set_error_handler([](const httplib::Request&, httplib::Response& response) {
+            if (response.body.empty()) respond(response, {{"error", "Request failed or resource not found"}}, response.status);
+        });
+        server.set_exception_handler([](const httplib::Request&, httplib::Response& response, std::exception_ptr) {
+            respond(response, {{"error", "Internal server error; check the console"}}, 500);
+        });
+        server.set_logger([](const httplib::Request& request, const httplib::Response& response) {
+            if (!starts(request.path, "/api/messages") && request.path != "/favicon.ico" && request.path != "/api/ping")
+                log("HTTP", request.method + ' ' + request.path + " -> " + std::to_string(response.status));
+        });
+    };
+    auto logListening = [](const AppConfig& current, const std::string& bindHost) {
+        if (current.allowRemote) {
+            log("INFO", "Server: http://" + bindHost + ':' + std::to_string(current.httpPort) + " (remote access enabled, password required)");
+            log("INFO", "Open http://<this computer's IP>:" + std::to_string(current.httpPort) + " from other devices on the network; traffic is plain HTTP, use only on trusted networks.");
+        } else {
+            log("INFO", "Server: http://localhost:" + std::to_string(current.httpPort));
+            log("INFO", "Also available at http://127.0.0.1:" + std::to_string(current.httpPort));
+        }
+    };
     log("INFO", "Config: " + configPath.u8string());
-    if (config.allowRemote) {
-        log("INFO", "Server: http://" + bindHost + ':' + std::to_string(config.httpPort) + " (remote access enabled, password required)");
-        log("INFO", "Open http://<this computer's IP>:" + std::to_string(config.httpPort) + " from other devices on the network; traffic is plain HTTP, use only on trusted networks.");
-    } else {
-        log("INFO", "Server: http://localhost:" + std::to_string(config.httpPort));
-        log("INFO", "Also available at http://127.0.0.1:" + std::to_string(config.httpPort));
-    }
     log("INFO", "Configured accounts: " + std::to_string(config.accounts.size()) +
         "; minimum refresh interval: " + (config.accounts.empty() ? "30" : std::to_string(config.accounts.front().refreshSeconds)) +
         " s; press Ctrl+C to stop.");
-    if (!config.anyReady()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password, then restart.");
+    if (!config.anyReady()) log("INFO", "Mailbox not configured. Fill in [imap] server, username and password in the settings view or config.ini.");
     service.start();
     if (config.openBrowser && !noBrowser && !openBrowser("http://localhost:" + std::to_string(config.httpPort)))
         log("INFO", "Open the server address in your browser to read mail.");
-    // Signal handlers only set a flag; stop the server outside the signal context.
-    std::atomic<bool> listening{true};
-    std::thread stopWatcher([&] {
-        while (listening) {
-            if (signals.requested() && server.is_running()) { server.stop(); break; }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    bool ok = true;
+    bool firstBind = true;
+    int rollbackTries = 0;
+    struct BoundListen { int port = 0; bool allowRemote = false; std::string bindAddress; };
+    BoundListen lastBound;
+    while (true) {
+        auto current = live.snapshot();
+        std::string bindHost = current.allowRemote ? current.bindAddress : std::string("127.0.0.1");
+        auto server = std::make_unique<httplib::Server>();
+        configureServer(*server);
+        rebindPending.store(false);
+        if (!server->bind_to_port(bindHost, current.httpPort)) {
+            if (firstBind) {
+                if (current.allowRemote)
+                    throw std::runtime_error("Cannot listen on " + bindHost + ':' + std::to_string(current.httpPort) + "; the address or port may be in use. Change [http] bind or port in config.ini.");
+                throw std::runtime_error("Cannot listen on localhost:" + std::to_string(current.httpPort) + "; the port may be in use. Change [http] port in config.ini.");
+            }
+            if (++rollbackTries > 1)
+                throw std::runtime_error("Cannot listen on " + bindHost + ':' + std::to_string(current.httpPort) + " after saving settings");
+            log("ERROR", "Cannot listen on " + bindHost + ':' + std::to_string(current.httpPort) + "; reverting to the previous listening address");
+            try {
+                auto text = readFile(configPath);
+                std::vector<ConfigUpdate> revert = {
+                    {"http", "port", std::to_string(lastBound.port)},
+                    {"http", "allow_remote", lastBound.allowRemote ? "true" : "false"},
+                    {"http", "bind", lastBound.bindAddress}
+                };
+                text = patchConfigText(text, revert);
+                writeConfigText(configPath, text);
+                auto reverted = parseConfigText(text);
+                live.store(reverted);
+                service.apply(reverted);
+            } catch (const std::exception& e) {
+                throw std::runtime_error(std::string("Cannot restore the previous listening address: ") + e.what());
+            }
+            continue;
         }
-    });
-    bool ok = false;
-    try { ok = server.listen_after_bind(); }
-    catch (...) { listening = false; stopWatcher.join(); throw; }
-    listening = false;
-    stopWatcher.join();
+        firstBind = false;
+        rollbackTries = 0;
+        lastBound = {current.httpPort, current.allowRemote, current.bindAddress};
+        logListening(current, bindHost);
+        std::atomic<bool> stopWatching{false};
+        std::atomic<int> reason{0};
+        // Signal handlers only set a flag; stop the server outside the signal context.
+        std::thread watcher([&] {
+            while (!stopWatching.load()) {
+                if (signals.requested() && reason.load() == 0) {
+                    reason.store(1);
+                    server->stop();
+                    break;
+                }
+                if (rebindPending.exchange(false) && reason.load() == 0) {
+                    reason.store(2);
+                    // Give the settings response a moment to flush before stopping the listener.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+                    server->stop();
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            }
+        });
+        try {
+            ok = server->listen_after_bind();
+        } catch (...) {
+            stopWatching.store(true);
+            if (server->is_running()) server->stop();
+            watcher.join();
+            throw;
+        }
+        stopWatching.store(true);
+        if (server->is_running()) server->stop();
+        watcher.join();
+        server.reset();
+        if (reason.load() == 1 || signals.requested()) break;
+        if (reason.load() == 2) {
+            log("INFO", "Rebinding HTTP server with updated settings...");
+            continue;
+        }
+        break;
+    }
     log("INFO", "Stopping server...");
     service.stop();
     return ok ? 0 : 1;
+
 }
 }
 

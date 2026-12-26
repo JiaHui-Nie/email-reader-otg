@@ -239,7 +239,9 @@ class MockImap(socketserver.StreamRequestHandler):
     def handle(self):
         state = self.server.state
         self.mailbox = 'INBOX'
-        self.request.settimeout(10)
+        # Long enough that idle connections kept alive by libcurl are not closed
+        # mid-test: login counts assert connection reuse, not this timeout.
+        self.request.settimeout(120)
         self.send('* OK local integration-test IMAP\r\n')
         try:
             while True:
@@ -457,8 +459,10 @@ def unused_port():
         return sock.getsockname()[1]
 
 
-def request(port, path='/api/messages', method='GET', headers=None):
-    data = b'' if method == 'POST' else None
+def request(port, path='/api/messages', method='GET', headers=None, body=None):
+    data = body if body is not None else (b'' if method == 'POST' else None)
+    if isinstance(data, str):
+        data = data.encode('utf-8')
     req = urllib.request.Request('http://127.0.0.1:%d%s' % (port, path), data=data, method=method, headers=headers or {})
     try:
         response = OPENER.open(req, timeout=12)
@@ -521,11 +525,19 @@ def launch(executable, config, directory, output, env=None):
                             stdout=output, stderr=subprocess.STDOUT, env=env, **options)
 
 
-def stop(process):
+def stop(process, wait=10, tolerate_undelivered=False):
     if process.poll() is None:
         try:
             process.send_signal(signal.CTRL_BREAK_EVENT if os.name == 'nt' else signal.SIGTERM)
-            process.wait(timeout=10)
+            try:
+                process.wait(timeout=wait)
+            except subprocess.TimeoutExpired:
+                if not tolerate_undelivered:
+                    raise
+                # Windows occasionally never delivers a console control event to
+                # a child whose startup DNS lookup failed; only cleanup relies on
+                # this fallback, the graceful shutdown check uses the strict path.
+                print('NOTE: console control event not delivered to process %d; terminating' % process.pid)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -897,7 +909,8 @@ def run(executable):
                     try:
                         until(lambda: 'Cannot resolve IMAP server' in request(proxy_http_port)[1].get('error', ''), 'proxy none overrides environment')
                     finally:
-                        stop(process)
+                        # The unresolvable host makes console signal delivery unreliable on Windows.
+                        stop(process, wait=4, tolerate_undelivered=True)
                 print('PASS: proxy = none disables environment proxy')
             finally:
                 if sys.exc_info()[0] is not None:
@@ -1107,6 +1120,124 @@ def run(executable):
             finally:
                 stop(process)
         print('PASS: remote access requires a password session cookie, rejects bad Host/Origin and throttles repeated failures')
+
+        # Saving settings in the UI writes config.ini and hot-applies accounts, limits and listener settings.
+        def settings_payload(settings_obj):
+            http = settings_obj['http']
+            payload_http = {
+                'port': str(http['port']),
+                'allow_remote': 'true' if http['allow_remote'] else 'false',
+                'bind': http['bind'],
+                'open_browser': 'true' if http['open_browser'] else 'false',
+            }
+            accounts = []
+            for acc in settings_obj['accounts']:
+                accounts.append({
+                    'section': acc['section'], 'server': acc['server'], 'port': str(acc['port']),
+                    'account': acc['account'], 'security': acc['security'], 'proxy': acc['proxy'],
+                    'mailbox': acc['mailbox'], 'refresh_interval': str(acc['refresh_interval']),
+                    'max_messages': str(acc['max_messages']), 'max_message_mb': str(acc['max_message_mb']),
+                    'max_attachment_mb': str(acc['max_attachment_mb']), 'timeout': str(acc['timeout']),
+                    'load_remote_images': 'true' if acc['load_remote_images'] else 'false',
+                    'high_fidelity': 'true' if acc['high_fidelity'] else 'false',
+                    'idle': 'true' if acc['idle'] else 'false',
+                })
+            return {'http': payload_http, 'accounts': accounts}
+
+        with state.lock:
+            state.messages = {
+                101: sample_message(),
+                910: b'From: two@example.test\r\nSubject: second mail\r\n\r\ntwo\r\n',
+            }
+        settings_port = unused_port()
+        settings_config = temp / 'settings.ini'
+        write_config(settings_config, imap.server_address[1], settings_port)
+        settings_config.write_text(settings_config.read_text(encoding='utf-8-sig') + '\n; keep this comment\n', encoding='utf-8')
+        with log_path.open('wb') as output:
+            process = launch(executable, settings_config, temp, output)
+            try:
+                def settings_get():
+                    code, data = request(settings_port, '/api/settings')
+                    return data if code == 200 else None
+                settings_obj = until(settings_get, 'settings endpoint')
+                assert settings_obj['http'] == {'port': settings_port, 'allow_remote': False,
+                    'access_password_set': False, 'bind': '0.0.0.0', 'open_browser': False}, settings_obj['http']
+                assert [a['section'] for a in settings_obj['accounts']] == ['imap']
+                account = settings_obj['accounts'][0]
+                assert account['password_set'] is True and 'password' not in account, account
+                assert account['max_messages'] == 2 and account['load_remote_images'] is False, account
+                until(lambda: request(settings_port)[1].get('total') == 2, 'settings fixture loaded')
+
+                payload = settings_payload(settings_obj)
+                payload['accounts'][0]['max_messages'] = '1'
+                payload['accounts'][0]['load_remote_images'] = 'true'
+                payload['accounts'].append({
+                    'section': 'imap.Work', 'server': '127.0.0.1', 'port': str(imap.server_address[1]),
+                    'account': 'reader@example.test', 'password': TEST_PASSWORD, 'security': 'none',
+                    'proxy': '', 'mailbox': 'INBOX', 'refresh_interval': '1', 'max_messages': '2',
+                    'max_message_mb': '1', 'max_attachment_mb': '50', 'timeout': '5',
+                    'load_remote_images': 'false', 'high_fidelity': 'false', 'idle': 'false'
+                })
+                code, saved = request(settings_port, '/api/settings', 'POST',
+                                      {'Content-Type': 'application/json'}, json.dumps(payload))
+                assert code == 200 and saved['ok'] is True and saved['listen_changed'] is False, saved
+                saved_text = settings_config.read_text(encoding='utf-8-sig')
+                assert '; keep this comment' in saved_text, saved_text
+                assert 'password = %s' % TEST_PASSWORD in saved_text, saved_text
+                assert 'max_messages = 1' in saved_text and 'load_remote_images = true' in saved_text, saved_text
+                assert '[imap.Work]' in saved_text, saved_text
+                code, after = request(settings_port)
+                assert code == 200 and after['max_messages'] == 1 and len(after['messages']) == 1 and after['total'] == 2, after
+                assert [a['section'] for a in after['accounts']] == ['imap', 'imap.Work'], after['accounts']
+                code, message = request(settings_port, '/api/message/101')
+                assert code == 200 and message['load_remote_images'] is True, message
+                def work_ready():
+                    code, data = request(settings_port, '/api/messages?section=imap.Work')
+                    return data if code == 200 and data.get('last_success') and data.get('total') == 2 else None
+                work = until(work_ready, 'hot-added account refresh')
+                assert work['section'] == 'imap.Work' and len(work['messages']) == 2, work
+                assert process.poll() is None
+                print('PASS: saving settings rewrites config.ini, preserves comments/passwords and hot-applies limits and new accounts')
+
+                bad_payload = settings_payload(until(settings_get, 'settings after save'))
+                bad_payload['accounts'][0]['max_messages'] = '0'
+                code, bad = request(settings_port, '/api/settings', 'POST',
+                                    {'Content-Type': 'application/json'}, json.dumps(bad_payload))
+                assert code == 400 and 'max_messages' in bad['error'], bad
+                assert 'max_messages = 1' in settings_config.read_text(encoding='utf-8-sig')
+                bad_payload = settings_payload(until(settings_get, 'settings after save'))
+                bad_payload['http']['allow_remote'] = 'true'
+                bad_payload['http']['bind'] = '127.0.0.1'
+                code, bad = request(settings_port, '/api/settings', 'POST',
+                                    {'Content-Type': 'application/json'}, json.dumps(bad_payload))
+                assert code == 400 and 'access_password' in bad['error'], bad
+                assert 'allow_remote = false' in settings_config.read_text(encoding='utf-8-sig')
+                assert request(settings_port, '/api/messages?section=imap.Work')[0] == 200
+                print('PASS: invalid settings are rejected without changing config.ini or the running accounts')
+
+                rebound_port = unused_port()
+                rebound_payload = settings_payload(until(settings_get, 'settings before rebound'))
+                rebound_payload['http']['port'] = str(rebound_port)
+                code, rebound = request(settings_port, '/api/settings', 'POST',
+                                        {'Content-Type': 'application/json'}, json.dumps(rebound_payload))
+                assert code == 200 and rebound['ok'] and rebound['listen_changed'] is True and rebound['port'] == rebound_port, rebound
+                def rebound_ready():
+                    code, data = request(rebound_port, '/api/settings')
+                    return data if code == 200 else None
+                rebound_settings = until(rebound_ready, 'HTTP listener rebound to the new port', timeout=15)
+                assert rebound_settings['http']['port'] == rebound_port
+                assert [a['section'] for a in rebound_settings['accounts']] == ['imap', 'imap.Work']
+                assert 'port = %d' % rebound_port in settings_config.read_text(encoding='utf-8-sig')
+                with socket.socket() as probe:
+                    assert probe.connect_ex(('127.0.0.1', settings_port)) != 0, 'old port should be closed after rebinding'
+                code, work_after = request(rebound_port, '/api/messages?section=imap.Work')
+                assert code == 200 and work_after['configured'] is True, work_after
+                assert process.poll() is None
+                print('PASS: changing the web port writes config.ini and rebinds the server immediately')
+            finally:
+                stop(process)
+        with state.lock:
+            state.messages.pop(910, None)
 
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')

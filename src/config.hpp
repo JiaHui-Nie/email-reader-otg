@@ -70,7 +70,8 @@ inline std::string displayNameForSection(const std::string& section) {
 
 inline std::string defaultConfigText() {
     return R"CONFIG(; Save this file as UTF-8. Values are not quoted; # and ; inside values are literal.
-; Restart the program after editing this file. Lines starting with ; or # are comments.
+; Changes saved in the settings view take effect immediately; restart the program after editing this file manually.
+; Lines starting with ; or # are comments.
 
 [http]
 ; Web port for the local page.
@@ -125,8 +126,7 @@ idle = false
 )CONFIG";
 }
 
-inline AppConfig loadConfig(const fs::path& path) {
-    auto text = readFile(path);
+inline AppConfig parseConfigText(std::string text) {
     if (text.find('\0') != std::string::npos) throw std::runtime_error("config.ini: NUL bytes are not allowed");
     if (starts(text, "\xEF\xBB\xBF")) text.erase(0, 3);
     std::map<std::string, SectionValues> sections;
@@ -206,6 +206,151 @@ inline AppConfig loadConfig(const fs::path& path) {
         return (lower(a.section) == "imap") > (lower(b.section) == "imap");
     });
     return app;
+}
+
+inline AppConfig loadConfig(const fs::path& path) { return parseConfigText(readFile(path)); }
+
+inline void writeConfigText(const fs::path& path, const std::string& text) {
+    auto temp = path;
+    temp += ".tmp";
+    {
+        std::ofstream out(temp, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot write config file: " + path.u8string());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        if (!out) {
+            std::error_code ignored;
+            fs::remove(temp, ignored);
+            throw std::runtime_error("Cannot write config file: " + path.u8string());
+        }
+    }
+    std::error_code ec;
+    fs::rename(temp, path, ec);
+    if (ec) {
+        fs::remove(path, ec);
+        ec.clear();
+        fs::rename(temp, path, ec);
+    }
+    if (ec) {
+        std::error_code ignored;
+        fs::remove(temp, ignored);
+        throw std::runtime_error("Cannot replace config file: " + path.u8string() + ": " + ec.message());
+    }
+}
+
+struct ConfigUpdate {
+    std::string section, key, value;
+};
+
+// Applies key/value updates to the config text in place, keeping comments,
+// ordering and unrelated sections intact. Missing keys are appended to their
+// section and missing sections are added at the end of the file.
+inline std::string patchConfigText(const std::string& original, const std::vector<ConfigUpdate>& updates) {
+    auto newline = original.find("\r\n") != std::string::npos ? std::string("\r\n") : std::string("\n");
+    std::vector<std::string> lines;
+    for (std::size_t start = 0; start < original.size();) {
+        auto end = original.find('\n', start);
+        if (end == std::string::npos) {
+            lines.push_back(original.substr(start));
+            break;
+        }
+        auto line = original.substr(start, end - start);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        lines.push_back(std::move(line));
+        start = end + 1;
+    }
+    struct SectionInfo {
+        std::size_t headerLine = 0, lastKeyLine = 0;
+        bool present = false;
+    };
+    std::map<std::string, SectionInfo> sections;
+    std::map<std::string, std::size_t> keyLines;
+    std::string current;
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        auto cleaned = trim(lines[i]);
+        if (cleaned.empty() || cleaned[0] == ';' || cleaned[0] == '#') continue;
+        if (cleaned.front() == '[' && cleaned.back() == ']') {
+            auto name = trim(cleaned.substr(1, cleaned.size() - 2));
+            current = lower(name);
+            auto& info = sections[current];
+            if (!info.present) {
+                info.headerLine = i;
+                info.lastKeyLine = i;
+                info.present = true;
+            }
+            continue;
+        }
+        auto eq = cleaned.find('=');
+        if (eq == std::string::npos || current.empty()) continue;
+        auto key = lower(trim(cleaned.substr(0, eq)));
+        keyLines[current + '\x1f' + key] = i;
+        sections[current].lastKeyLine = i;
+    }
+    struct Group {
+        std::string section, lowerSection;
+        std::vector<ConfigUpdate> values;
+        std::map<std::string, std::size_t> index;
+    };
+    std::vector<Group> groups;
+    std::map<std::string, std::size_t> groupIndex;
+    for (const auto& update : updates) {
+        auto sl = lower(update.section);
+        auto kl = lower(update.key);
+        auto found = groupIndex.find(sl);
+        if (found == groupIndex.end()) {
+            groupIndex[sl] = groups.size();
+            Group group;
+            group.section = update.section;
+            group.lowerSection = sl;
+            groups.push_back(std::move(group));
+            found = groupIndex.find(sl);
+        }
+        auto& group = groups[found->second];
+        auto existing = group.index.find(kl);
+        if (existing == group.index.end()) {
+            group.index[kl] = group.values.size();
+            group.values.push_back(update);
+        } else {
+            group.values[existing->second].value = update.value;
+        }
+    }
+    std::map<std::size_t, std::string> replacements;
+    std::map<std::size_t, std::vector<std::string>> inserts;
+    std::vector<std::string> extraLines;
+    for (const auto& group : groups) {
+        auto found = sections.find(group.lowerSection);
+        if (found == sections.end()) {
+            if (!extraLines.empty() || !lines.empty()) extraLines.push_back("");
+            extraLines.push_back("[" + group.section + "]");
+            for (const auto& update : group.values) extraLines.push_back(lower(update.key) + " = " + update.value);
+            continue;
+        }
+        for (const auto& update : group.values) {
+            auto kl = lower(update.key);
+            auto lineKey = group.lowerSection + '\x1f' + kl;
+            auto known = keyLines.find(lineKey);
+            std::string line = kl + " = " + update.value;
+            if (known != keyLines.end()) replacements[known->second] = std::move(line);
+            else inserts[found->second.lastKeyLine].push_back(std::move(line));
+        }
+    }
+    std::vector<std::string> out;
+    out.reserve(lines.size() + extraLines.size() + 16);
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        auto replaced = replacements.find(i);
+        out.push_back(replaced == replacements.end() ? lines[i] : replaced->second);
+        auto inserted = inserts.find(i);
+        if (inserted != inserts.end()) {
+            for (const auto& line : inserted->second) out.push_back(line);
+        }
+    }
+    out.insert(out.end(), extraLines.begin(), extraLines.end());
+    std::string result;
+    for (const auto& line : out) {
+        result += line;
+        result += newline;
+    }
+    return result;
 }
 
 // Loads config.ini, first writing the commented default template when the file does not exist yet.

@@ -1,5 +1,7 @@
 """Check actual HTML preview layout and isolation in an installed Chromium browser."""
 import argparse
+import base64
+import copy
 import html
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -12,17 +14,124 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[1]
+PIXEL_GIF = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7')
+
+
+def default_settings(port):
+    return {
+        'http': {'port': port, 'allow_remote': False, 'access_password_set': False,
+                 'bind': '0.0.0.0', 'open_browser': False},
+        'accounts': [{
+            'section': 'imap', 'name': '', 'account': 'demo@example.test', 'password_set': True,
+            'mailbox': 'INBOX', 'server': 'imap.example.test', 'port': 993, 'security': 'ssl',
+            'proxy': '', 'refresh_interval': 30, 'max_messages': 20, 'max_message_mb': 5,
+            'max_attachment_mb': 10, 'timeout': 20, 'load_remote_images': False, 'idle': False,
+            'high_fidelity': False, 'ready': True
+        }]
+    }
 
 
 class PreviewHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
 
+    def send_json(self, status, data):
+        body = json.dumps(data).encode('utf-8')
+        self.send_response(status)
+        self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        path = self.path.split('?', 1)[0]
+        if path != '/api/settings':
+            self.send_error(404)
+            return
+        length = int(self.headers.get('Content-Length') or 0)
+        try:
+            payload = json.loads(self.rfile.read(length).decode('utf-8'))
+        except (ValueError, UnicodeDecodeError):
+            self.send_json(400, {'error': 'Invalid settings request'})
+            return
+        self.server.posted_settings.append(payload)
+        settings = copy.deepcopy(self.server.settings)
+        try:
+            http = payload.get('http') or {}
+            port = int(str(http.get('port', '')).strip())
+            if not 1 <= port <= 65535:
+                raise ValueError('port')
+            accounts = []
+            old_accounts = {entry['section'].lower(): entry for entry in settings['accounts']}
+            for item in payload.get('accounts') or []:
+                if not re.fullmatch(r'imap(?:[._-][A-Za-z0-9._-]+)?', str(item.get('section', '')), re.I):
+                    raise ValueError('section')
+                if int(str(item.get('max_messages', '')).strip()) < 1:
+                    raise ValueError('max_messages')
+                section = item['section']
+                base = copy.deepcopy(old_accounts.get(section.lower(), {}))
+                base.update({
+                    'section': section,
+                    'name': section[5:] if section.lower().startswith(('imap.', 'imap_', 'imap-')) else '',
+                    'account': str(item.get('account', '')).strip(),
+                    'server': str(item.get('server', '')).strip(),
+                    'port': int(str(item.get('port', '')).strip()),
+                    'security': str(item.get('security', 'ssl')),
+                    'proxy': str(item.get('proxy', '')).strip(),
+                    'mailbox': str(item.get('mailbox', 'INBOX')).strip() or 'INBOX',
+                    'refresh_interval': int(str(item.get('refresh_interval', '')).strip()),
+                    'max_messages': int(str(item.get('max_messages', '')).strip()),
+                    'max_message_mb': int(str(item.get('max_message_mb', '')).strip()),
+                    'max_attachment_mb': int(str(item.get('max_attachment_mb', '')).strip()),
+                    'timeout': int(str(item.get('timeout', '')).strip()),
+                    'load_remote_images': item.get('load_remote_images') == 'true',
+                    'high_fidelity': item.get('high_fidelity') == 'true',
+                    'idle': item.get('idle') == 'true'
+                })
+                if item.get('password'):
+                    base['password_set'] = True
+                accounts.append(base)
+        except (TypeError, ValueError, AttributeError, KeyError) as error:
+            message = str(error)
+            if message in ('port', 'section', 'max_messages'):
+                message = {'port': 'port must be between 1 and 65535',
+                           'section': 'Invalid account section',
+                           'max_messages': 'max_messages must be a positive integer'}[message]
+            else:
+                message = 'Invalid settings value: ' + message
+            self.send_json(400, {'error': message})
+            return
+        before = settings['http']
+        allow_remote = http.get('allow_remote') == 'true'
+        bind = str(http.get('bind', '')).strip()
+        changed = port != before['port'] or allow_remote != before['allow_remote'] or bind != before['bind']
+        settings['http'] = {'port': port, 'allow_remote': allow_remote,
+                            'access_password_set': before['access_password_set'] or bool(http.get('access_password')),
+                            'bind': bind, 'open_browser': http.get('open_browser') == 'true'}
+        settings['accounts'] = accounts
+        self.server.settings = settings
+        self.send_json(200, {'ok': True, 'listen_changed': changed, 'port': port, 'settings': settings})
+
     def do_GET(self):
         path = self.path.split('?', 1)[0]
         if path.startswith('/forbidden/'):
             self.server.forbidden.append(self.path)
             self.send_error(404)
+            return
+        if path == '/api/ping':
+            self.server.pings += 1
+            self.send_response(200)
+            self.send_header('Content-Type', 'image/gif')
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Length', str(len(PIXEL_GIF)))
+            self.end_headers()
+            self.wfile.write(PIXEL_GIF)
+            return
+        if path == '/api/settings':
+            self.send_json(200, self.server.settings)
+            return
+        if path == '/test-settings':
+            self.send_json(200, {'posted': self.server.posted_settings, 'pings': self.server.pings})
             return
         if path in ('/api/messages', '/test-requests', '/api/folders'):
             if path == '/api/folders':
@@ -102,6 +211,9 @@ def main():
         return 77
     with ThreadingHTTPServer(('127.0.0.1', args.port), PreviewHandler) as server:
         server.forbidden = []
+        server.posted_settings = []
+        server.pings = 0
+        server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
         server.folders = {
             'section': 'imap', 'delimiter': '/',
@@ -131,7 +243,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='email-preview-browser-') as profile:
                 result = subprocess.run([
                     executable, '--headless', '--no-first-run', '--disable-background-networking',
-                    '--user-data-dir=' + profile, '--dump-dom', '--virtual-time-budget=5000', url
+                    '--user-data-dir=' + profile, '--dump-dom', '--virtual-time-budget=15000', url
                 ], capture_output=True, encoding='utf-8', errors='replace', timeout=90)
             report = re.search(r'<pre id="results" data-status="([^"]+)">(.*?)</pre>', result.stdout, re.S)
             if report:

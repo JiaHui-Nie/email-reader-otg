@@ -129,7 +129,7 @@
     [hidden] { display: none !important; }
     @media(max-width: 800px) { main { grid-template-columns: 1fr; margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #list { max-height: 34vh; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
 
-    /* 设置弹窗（界面预览） */
+    /* 设置弹窗 */
     .modal-backdrop { position: fixed; inset: 0; background: rgba(16, 28, 45, .48); display: flex; align-items: center; justify-content: center; z-index: 20; padding: 20px; }
     .modal { background: #fff; border-radius: 12px; width: min(800px, 100%); max-height: 94vh; display: flex; flex-direction: column; box-shadow: 0 18px 50px rgba(0,0,0,.22); overflow: hidden; }
     .modal-head { padding: 12px 22px; border-bottom: 1px solid #e2e7ef; display: flex; align-items: center; justify-content: space-between; }
@@ -157,6 +157,7 @@
     .new-account-row input { font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid #d5dde8; border-radius: 6px; width: 200px; }
     .modal-note { font-size: 12px; color: #8996a8; line-height: 1.5; }
     .modal-foot { padding: 10px 22px; border-top: 1px solid #e2e7ef; display: flex; justify-content: flex-end; gap: 10px; align-items: center; }
+    .modal-error { color: #b42318; font-size: 12px; line-height: 1.5; margin-right: auto; overflow-wrap: anywhere; }
     .btn-primary { background: #2469b4; color: #fff; border: 0; border-radius: 7px; padding: 9px 18px; }
     .btn-ghost { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 7px; padding: 9px 18px; }
   </style>
@@ -218,9 +219,8 @@
         </div>
         <div class="account-card" id="accountCard"></div>
       </div>
-      <div class="modal-note" data-i18n="settingsPreviewNote">设置界面为样式预览，保存与配置热更新尚未接入；修改 config.ini 后需重启程序。</div>
     </div>
-    <div class="modal-foot"><button class="btn-ghost" id="settingsCancel" type="button" data-i18n="cancel">取消</button><button class="btn-primary" id="settingsSave" type="button" data-i18n="saveSettings">保存设置</button></div>
+    <div class="modal-foot"><div class="modal-error" id="settingsError" role="alert" hidden></div><button class="btn-ghost" id="settingsCancel" type="button" data-i18n="cancel">取消</button><button class="btn-primary" id="settingsSave" type="button" data-i18n="saveSettings">保存设置</button></div>
   </div>
 </div>
 
@@ -762,7 +762,7 @@ function buildSidebar() {
   const refresh = navRow('refresh', t('refresh'), refreshTitle(), {id: 'refresh'});
   refresh.addEventListener('click', refreshInbox);
   const settings = navRow('settings', t('settings'), t('settings'), {id: 'settings'});
-  settings.addEventListener('click', () => { $('settingsModal').hidden = false; renderSettings(); });
+  settings.addEventListener('click', () => { openSettings(); });
   const toggle = navRow('collapse', collapsed ? t('expand') : t('collapse'), collapsed ? t('expandSidebar') : t('collapseSidebar'), {id: 'toggle'});
   toggle.addEventListener('click', toggleSidebar);
   bottom.append(refresh, settings, toggle);
@@ -814,12 +814,91 @@ function syncSidebarState() {
   toggle.title = collapsed ? t('expandSidebar') : t('collapseSidebar');
 }
 
-/* 设置界面（样式预览） */
+/* 设置界面：从 /api/settings 回填，保存后写入 config.ini 并热更新 */
 let settingsAccounts = [], settingsTab = 'imap', creatingAccount = false;
-function renderSettings() {
-  settingsAccounts = accounts().map(acc => ({...acc}));
-  if (!settingsAccounts.length) settingsAccounts = [{section: 'imap', account: ''}];
+let settingsHttp = null, settingsLoaded = false, settingsSaving = false, settingsLoadVersion = 0;
+function defaultHttpSettings() {
+  return {port: 8080, allow_remote: false, access_password_set: false, bind: '0.0.0.0', open_browser: true, _password: ''};
+}
+function defaultAccountDraft(section, name) {
+  return {section, name: name || '', account: '', password_set: false, server: '', port: 993,
+    security: 'ssl', proxy: '', mailbox: 'INBOX', refresh_interval: 30, max_messages: 50,
+    max_message_mb: 20, max_attachment_mb: 50, timeout: 30,
+    load_remote_images: false, high_fidelity: false, idle: false};
+}
+function showSettingsError(message) {
+  const box = $('settingsError');
+  if (!box) return;
+  box.textContent = message || '';
+  box.hidden = !message;
+}
+function captureHttpDraft() {
+  if (!settingsHttp) return;
+  if ($('cfgHttpPort')) settingsHttp.port = $('cfgHttpPort').value.trim();
+  if ($('cfgRemote')) settingsHttp.allow_remote = $('cfgRemote').value === 'true';
+  if ($('cfgBind')) settingsHttp.bind = $('cfgBind').value.trim();
+  if ($('cfgOpenBrowser')) settingsHttp.open_browser = $('cfgOpenBrowser').value === 'true';
+  if ($('cfgAccessPassword')) settingsHttp._password = $('cfgAccessPassword').value;
+}
+function captureAccountDraft() {
+  const acc = settingsAccounts.find(a => a.section === settingsTab);
+  if (!acc || !$('cfgServer')) return;
+  acc.server = $('cfgServer').value.trim();
+  acc.port = $('cfgPort').value.trim();
+  acc.account = $('cfgUsername').value.trim();
+  acc.security = $('cfgSecurity').value || 'ssl';
+  acc.proxy = $('cfgProxy').value.trim();
+  acc.mailbox = $('cfgMailbox').value.trim();
+  acc.refresh_interval = $('cfgInterval').value.trim();
+  acc.max_messages = $('cfgMaxMessages').value.trim();
+  acc.max_message_mb = $('cfgMaxMb').value.trim();
+  acc.max_attachment_mb = $('cfgMaxAttachmentMb').value.trim();
+  acc.timeout = $('cfgTimeout').value.trim();
+  acc.load_remote_images = $('cfgRemoteImages').value === 'true';
+  acc.high_fidelity = $('cfgHighFidelity').value === 'true';
+  acc.idle = $('cfgIdle').value === 'true';
+  acc._password = $('cfgPassword').value;
+}
+function renderHttpSettings() {
+  if (!settingsHttp) settingsHttp = defaultHttpSettings();
+  $('cfgHttpPort').value = settingsHttp.port ?? '';
+  $('cfgRemote').value = settingsHttp.allow_remote ? 'true' : 'false';
+  $('cfgBind').value = settingsHttp.bind ?? '';
+  $('cfgOpenBrowser').value = settingsHttp.open_browser ? 'true' : 'false';
+  $('cfgAccessPassword').value = settingsHttp._password || '';
+  $('cfgAccessPassword').placeholder = settingsHttp.access_password_set ? t('passwordPlaceholder') : t('accessPasswordPlaceholder');
+}
+async function openSettings() {
+  $('settingsModal').hidden = false;
+  showSettingsError('');
+  const version = ++settingsLoadVersion;
+  settingsLoaded = false;
+  try {
+    const data = await api('/api/settings');
+    if (version !== settingsLoadVersion) return;
+    settingsHttp = {...defaultHttpSettings(), ...(data.http || {})};
+    settingsAccounts = (Array.isArray(data.accounts) ? data.accounts : []).map(acc => ({...acc}));
+  } catch (error) {
+    if (version !== settingsLoadVersion) return;
+    settingsHttp = defaultHttpSettings();
+    settingsAccounts = [];
+    showSettingsError(error.message);
+  }
+  if (!settingsAccounts.length) settingsAccounts = [defaultAccountDraft('imap')];
   if (!settingsAccounts.some(a => a.section === settingsTab)) settingsTab = settingsAccounts[0].section;
+  settingsLoaded = true;
+  renderSettings(false);
+}
+function closeSettings() {
+  settingsLoadVersion++;
+  $('settingsModal').hidden = true;
+}
+function renderSettings(preserve = true) {
+  if (preserve && settingsLoaded) { captureHttpDraft(); captureAccountDraft(); }
+  if (!settingsHttp) settingsHttp = defaultHttpSettings();
+  if (!settingsAccounts.length) settingsAccounts = [defaultAccountDraft('imap')];
+  if (!settingsAccounts.some(a => a.section === settingsTab)) settingsTab = settingsAccounts[0].section;
+  renderHttpSettings();
   buildTimezoneOptions();
   buildTimeFormatInput();
   renderSettingsTabs();
@@ -832,7 +911,14 @@ function renderSettingsTabs() {
     const tab = node('button', 'tab' + (acc.section === settingsTab ? ' active' : ''), sectionName(acc));
     tab.type = 'button';
     tab.title = acc.section + (acc.account ? ' · ' + acc.account : '');
-    tab.addEventListener('click', () => { settingsTab = acc.section; creatingAccount = false; renderSettingsTabs(); renderSettingsCard(); });
+    tab.addEventListener('click', () => {
+      captureHttpDraft();
+      captureAccountDraft();
+      settingsTab = acc.section;
+      creatingAccount = false;
+      showSettingsError('');
+      renderSettings(false);
+    });
     tabs.append(tab);
   }
   const add = node('button', 'tab-add', '+');
@@ -873,7 +959,7 @@ function renderSettingsCard() {
     field(t('imapServer'), 'cfgServer', acc.server, 'imap.example.com'),
     field(t('port'), 'cfgPort', acc.port, '993'),
     field(t('mailboxAccount'), 'cfgUsername', acc.account, 'name@example.com', true),
-    field(t('password'), 'cfgPassword', '', t('passwordPlaceholder'), true, 'password'),
+    field(t('password'), 'cfgPassword', acc._password || '', t('passwordPlaceholder'), true, 'password'),
     selectField(t('security'), 'cfgSecurity', acc.security || 'ssl', [['ssl', t('ssl')], ['starttls', t('starttls')], ['none', t('none')]]),
     field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder')),
     field(t('mailbox'), 'cfgMailbox', acc.mailbox || 'INBOX', t('mailboxPlaceholder'), true)
@@ -895,17 +981,123 @@ function renderSettingsCard() {
 function createAccount() {
   const input = $('newSectionName');
   const name = input.value.trim();
-  if (!/^[A-Za-z0-9_.-]+$/.test(name)) { notice(t('noticeSectionChars')); return; }
-  if (name.toLowerCase() === 'imap') { notice(t('noticeReserved')); return; }
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) { showSettingsError(t('noticeSectionChars')); return; }
+  if (name.toLowerCase() === 'imap') { showSettingsError(t('noticeReserved')); return; }
   const section = 'imap.' + name;
-  if (settingsAccounts.some(a => a.section.toLowerCase() === section.toLowerCase())) { notice(t('noticeExists', {name})); return; }
-  settingsAccounts.push({section, name, account: ''});
+  if (settingsAccounts.some(a => a.section.toLowerCase() === section.toLowerCase())) { showSettingsError(t('noticeExists', {name})); return; }
+  captureHttpDraft();
+  captureAccountDraft();
+  settingsAccounts.push(defaultAccountDraft(section, name));
   settingsTab = section;
   creatingAccount = false;
   input.value = '';
-  notice('');
-  renderSettingsTabs();
-  renderSettingsCard();
+  showSettingsError('');
+  renderSettings(false);
+}
+function settingsPayload() {
+  captureHttpDraft();
+  captureAccountDraft();
+  const http = {
+    port: String(settingsHttp.port ?? '').trim(),
+    allow_remote: settingsHttp.allow_remote ? 'true' : 'false',
+    bind: String(settingsHttp.bind ?? '').trim(),
+    open_browser: settingsHttp.open_browser ? 'true' : 'false'
+  };
+  if (settingsHttp._password) http.access_password = settingsHttp._password;
+  const accounts = settingsAccounts.map(acc => {
+    const item = {
+      section: acc.section,
+      server: String(acc.server ?? '').trim(),
+      port: String(acc.port ?? '').trim(),
+      account: String(acc.account ?? '').trim(),
+      security: acc.security || 'ssl',
+      proxy: String(acc.proxy ?? '').trim(),
+      mailbox: String(acc.mailbox || 'INBOX').trim(),
+      refresh_interval: String(acc.refresh_interval ?? '').trim(),
+      max_messages: String(acc.max_messages ?? '').trim(),
+      max_message_mb: String(acc.max_message_mb ?? '').trim(),
+      max_attachment_mb: String(acc.max_attachment_mb ?? '').trim(),
+      timeout: String(acc.timeout ?? '').trim(),
+      load_remote_images: acc.load_remote_images === true || acc.load_remote_images === 'true' ? 'true' : 'false',
+      high_fidelity: acc.high_fidelity === true || acc.high_fidelity === 'true' ? 'true' : 'false',
+      idle: acc.idle === true || acc.idle === 'true' ? 'true' : 'false'
+    };
+    if (acc._password) item.password = acc._password;
+    return item;
+  });
+  return {http, accounts};
+}
+function waitForPort(port, timeoutMs = 15000) {
+  return new Promise(resolve => {
+    const started = Date.now();
+    const attempt = () => {
+      let settled = false;
+      const probe = new Image();
+      const next = ok => {
+        if (settled) return;
+        settled = true;
+        if (ok) resolve(true);
+        else if (Date.now() - started > timeoutMs) resolve(false);
+        else setTimeout(attempt, 300);
+      };
+      probe.onload = () => next(true);
+      probe.onerror = () => next(false);
+      probe.src = location.protocol + '//' + location.hostname + ':' + port + '/api/ping?t=' + Date.now();
+    };
+    attempt();
+  });
+}
+async function saveSettings() {
+  if (settingsSaving) return;
+  settingsSaving = true;
+  $('settingsSave').disabled = true;
+  showSettingsError('');
+  const payload = settingsPayload();
+  const previousAccount = activeAccount();
+  const previousDefault = previousAccount ? (previousAccount.mailbox || 'INBOX') : '';
+  const previousSection = activeSection;
+  try {
+    const result = await api('/api/settings', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(payload)});
+    if (result.settings) {
+      settingsHttp = {...defaultHttpSettings(), ...(result.settings.http || {})};
+      settingsAccounts = (Array.isArray(result.settings.accounts) ? result.settings.accounts : []).map(acc => ({...acc}));
+      if (!settingsAccounts.some(a => a.section === settingsTab)) settingsTab = settingsAccounts.length ? settingsAccounts[0].section : 'imap';
+    }
+    closeSettings();
+    const currentPort = location.port || (location.protocol === 'https:' ? '443' : '80');
+    const newPort = String(result.port ?? currentPort);
+    const portChanged = result.listen_changed && newPort !== String(currentPort);
+    if (result.listen_changed) {
+      notice(t('noticeApplying'));
+      if (!portChanged) await new Promise(resolve => setTimeout(resolve, 600));
+      const ready = await waitForPort(newPort);
+      if (!ready) { notice(t('noticeRebindFailed')); return; }
+      if (portChanged) {
+        location.replace(location.protocol + '//' + location.hostname + ':' + newPort + location.pathname + location.search + location.hash);
+        return;
+      }
+    }
+    if (result.settings) {
+      const incoming = (result.settings.accounts || []).find(a => previousSection && a.section === previousSection)
+        || (result.settings.accounts || [])[0];
+      if (incoming && previousDefault
+          && String(incoming.mailbox || 'INBOX').toLowerCase() !== String(previousDefault).toLowerCase()
+          && activeFolder.toLowerCase() === String(previousDefault).toLowerCase()) {
+        activeFolder = incoming.mailbox || 'INBOX';
+        selected = '';
+      }
+    }
+    accountBoxSignature = '';
+    await poll();
+    await loadFolders();
+    updateAccount();
+    notice(t('noticeSaved'));
+  } catch (error) {
+    showSettingsError(error.message);
+  } finally {
+    settingsSaving = false;
+    $('settingsSave').disabled = false;
+  }
 }
 
 function renderList(messages) {
@@ -1514,9 +1706,9 @@ async function refreshInbox() {
   try { await api('/api/refresh' + sectionQuery(), {method: 'POST'}); await poll(); }
   catch (error) { notice(error.message); $('refresh').disabled = false; }
 }
-$('settingsClose').addEventListener('click', () => { $('settingsModal').hidden = true; });
-$('settingsCancel').addEventListener('click', () => { $('settingsModal').hidden = true; });
-$('settingsSave').addEventListener('click', () => { $('settingsModal').hidden = true; notice(t('noticeSavePreview')); });
+$('settingsClose').addEventListener('click', closeSettings);
+$('settingsCancel').addEventListener('click', closeSettings);
+$('settingsSave').addEventListener('click', saveSettings);
 $('cfgLanguage').addEventListener('change', async event => {
   languagePref = event.target.value;
   try { localStorage.setItem(LANG_KEY, languagePref); } catch (_) {}
@@ -1540,10 +1732,10 @@ $('cfgTimeFormat').addEventListener('keydown', event => { if (event.key === 'Ent
 $('newAccountConfirm').addEventListener('click', createAccount);
 $('newSectionName').addEventListener('keydown', event => { if (event.key === 'Enter') createAccount(); });
 $('newAccountCancel').addEventListener('click', () => { creatingAccount = false; $('newAccountRow').hidden = true; });
-$('settingsModal').addEventListener('click', event => { if (event.target === $('settingsModal')) $('settingsModal').hidden = true; });
+$('settingsModal').addEventListener('click', event => { if (event.target === $('settingsModal')) closeSettings(); });
 document.addEventListener('click', event => { if (!$('accountBox').contains(event.target)) closeAccountMenu(); });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') { $('settingsModal').hidden = true; closeAccountMenu(); }
+  if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); }
   if ((event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
     const input = document.querySelector('.find-bar input');
     if (input) { event.preventDefault(); input.focus(); input.select(); }
