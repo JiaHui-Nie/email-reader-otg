@@ -131,16 +131,61 @@ inline void validateImapResponse(const std::string& raw, const std::string& pass
     }
 }
 
+// Reuse one easy handle per thread so the authenticated IMAP connection stays
+// alive across commands; easy handles are not safe to share between threads.
+struct ImapConnection {
+    CURL* handle = nullptr;
+    std::string fingerprint;
+    bool broken = false;
+    ImapConnection() = default;
+    ~ImapConnection() { if (handle) curl_easy_cleanup(handle); }
+    ImapConnection(const ImapConnection&) = delete;
+    ImapConnection& operator=(const ImapConnection&) = delete;
+
+    static std::string keyFor(const Config& c) {
+        return lower(c.server) + ':' + std::to_string(c.imapPort) + '|' + c.username + '|' + c.password
+             + '|' + c.mailbox + '|' + lower(c.security) + '|' + lower(c.proxy);
+    }
+    CURL* acquire(const Config& c) {
+        auto key = keyFor(c);
+        if (!handle || broken || key != fingerprint) {
+            if (handle) curl_easy_cleanup(handle);
+            handle = curl_easy_init();
+            fingerprint = std::move(key);
+            broken = false;
+        } else {
+            // curl_easy_reset keeps the live connection, TLS session and login state.
+            curl_easy_reset(handle);
+        }
+        if (!handle) throw std::runtime_error("Cannot create libcurl request");
+        return handle;
+    }
+    void detachCallbacks() {
+        if (handle) {
+            curl_easy_setopt(handle, CURLOPT_HEADERDATA, nullptr);
+            curl_easy_setopt(handle, CURLOPT_WRITEDATA, nullptr);
+        }
+    }
+    void drop() { broken = true; }
+};
+inline ImapConnection& imapConnection() {
+    static thread_local ImapConnection connection;
+    return connection;
+}
+
 inline std::string requestImap(const Config& c, const std::string& command, std::size_t maxBytes) {
     ImapResponse response{{}, maxBytes};
     char error[CURL_ERROR_SIZE]{};
-    std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), curl_easy_cleanup);
-    if (!curl) throw std::runtime_error("Cannot create libcurl request");
+    auto& connection = imapConnection();
+    // Any failure can leave unread bytes on the wire; discard the connection
+    // before the next command instead of reusing a desynchronized session.
+    struct Guard { ImapConnection& connection; bool drop = true; ~Guard() { if (drop) connection.drop(); } } guard{connection};
+    CURL* curl = connection.acquire(c);
     auto host = c.server;
     if (host.find(':') != std::string::npos && host.front() != '[') host = '[' + host + ']';
     auto url = std::string(c.security == "ssl" ? "imaps://" : "imap://") + host + ':' + std::to_string(c.imapPort) + '/' + urlEncode(c.mailbox);
     auto option = [&](CURLoption key, auto value) {
-        auto status = curl_easy_setopt(curl.get(), key, value);
+        auto status = curl_easy_setopt(curl, key, value);
         if (status != CURLE_OK) throw std::runtime_error("Cannot configure libcurl: " + std::string(curl_easy_strerror(status)));
     };
     option(CURLOPT_URL, url.c_str());
@@ -164,16 +209,16 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
     option(CURLOPT_HEADERDATA, &response);
     option(CURLOPT_WRITEFUNCTION, receiveImapBody);
     option(CURLOPT_WRITEDATA, &response);
-    auto status = curl_easy_perform(curl.get());
+    auto status = curl_easy_perform(curl);
     // Some libcurl versions leave the tagged FETCH completion buffered when a
     // short literal arrives in one read. A NOOP on the same connection drains
     // that metadata before the response is parsed (UID may follow the literal).
     if (status == CURLE_OK && starts(command, "UID FETCH ")) {
         option(CURLOPT_CUSTOMREQUEST, "NOOP");
-        status = curl_easy_perform(curl.get());
+        error[0] = '\0';
+        status = curl_easy_perform(curl);
     }
-    // Keep callback storage alive until cleanup has finished.
-    curl.reset();
+    connection.detachCallbacks();
     if (response.tooLarge) throw std::runtime_error("IMAP response exceeds the configured size limit");
     if (response.allocationFailed) throw std::runtime_error("Cannot allocate memory for the IMAP response");
     if (status != CURLE_OK) {
@@ -194,6 +239,7 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
         throw std::runtime_error(reason + ": " + redact(redact(trim(error[0] ? error : curl_easy_strerror(status)), c.password), c.proxy));
     }
     validateImapResponse(response.data, c.password, maxBytes);
+    guard.drop = false;
     return std::move(response.data);
 }
 

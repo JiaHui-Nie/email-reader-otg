@@ -80,6 +80,8 @@ class MailState:
         self.fail_fetch_completion = False
         self.reported_sizes = {}
         self.search_delay = 0.0
+        self.logins = 0
+        self.force_disconnect = False
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -100,8 +102,12 @@ class MockImap(socketserver.StreamRequestHandler):
                 tag, command = line.split(' ', 1)
                 upper = command.upper()
                 with state.lock:
+                    disconnect = state.force_disconnect
+                    state.force_disconnect = False
                     if not upper.startswith('LOGIN '):
                         state.commands.append(command)
+                if disconnect:
+                    break
                 if upper == 'CAPABILITY':
                     self.send('* CAPABILITY IMAP4rev1 UIDPLUS\r\n' + tag + ' OK CAPABILITY completed\r\n')
                 elif upper.startswith('LOGIN '):
@@ -109,6 +115,8 @@ class MockImap(socketserver.StreamRequestHandler):
                     if len(parts) != 3 or parts[1] != 'reader@example.test' or parts[2] != TEST_PASSWORD or state.fail_login:
                         self.send(tag + ' NO [AUTHENTICATIONFAILED] Invalid credentials\r\n')
                     else:
+                        with state.lock:
+                            state.logins += 1
                         self.send(tag + ' OK LOGIN completed\r\n')
                 elif upper.startswith(('SELECT ', 'EXAMINE ')):
                     with state.lock:
@@ -348,6 +356,11 @@ def run(executable):
                 assert status == 200 and message['subject'] == '旧编码邮件' and '这是 GBK 正文。' in message['text'], message
                 print('PASS: automatic refresh and GB2312/GBK decoding')
 
+                base_logins, base_searches = state.logins, state.searches
+                until(lambda: state.searches >= base_searches + 3, 'several automatic refreshes', timeout=12)
+                assert state.logins == base_logins, (base_logins, state.logins)
+                print('PASS: IMAP easy handle reuses the authenticated connection across refreshes')
+
                 malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
                              b'Subject: malformed UTF-8 body\r\n'
                              b'Content-Type: text/plain; charset=utf-8\r\n'
@@ -415,8 +428,11 @@ def run(executable):
                         del state.reported_sizes[404]
                 print('PASS: streaming response limit also rejects underreported message sizes')
 
+                # A pooled IMAP session stays authenticated, so simulate a dropped
+                # connection to force a fresh LOGIN that the server rejects.
                 with state.lock:
                     state.fail_login = True
+                    state.force_disconnect = True
                 request(http_port, '/api/refresh', 'POST')
                 until(lambda: 'login failed' in request(http_port)[1]['error'], 'login error surfaced')
                 assert len(request(http_port)[1]['messages']) == 2
