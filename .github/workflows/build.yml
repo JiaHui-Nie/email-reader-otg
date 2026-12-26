@@ -107,7 +107,7 @@ jobs:
         run: cmake --install build --config Release --prefix build/portable
 
       - name: 加入说明和空白配置模板
-        run: cp README.md LICENSE config.ini build/portable/
+        run: cp README.md README.zh-CN.md LICENSE config.ini build/portable/
 
       - name: 为正式版本生成 Changelog
         if: github.ref_type == 'tag'
@@ -127,7 +127,7 @@ jobs:
           if [[ "$RUNNER_OS" == 'Windows' ]]; then
             executable=email.exe
           fi
-          files=("$executable" web config.ini licenses LICENSE README.md)
+          files=("$executable" web config.ini licenses LICENSE README.md README.zh-CN.md)
           if [[ -f CHANGELOG.md ]]; then
             files+=(CHANGELOG.md)
           fi
