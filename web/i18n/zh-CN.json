@@ -108,5 +108,9 @@
   "findPrev": "上一个",
   "findNext": "下一个",
   "findCount": "{index} / {total}",
-  "findNoMatch": "无匹配"
+  "findNoMatch": "无匹配",
+  "highFidelity": "HTML 高保真模式",
+  "highFidelityNo": "否（默认，清理后渲染）",
+  "highFidelityYes": "是（外链 CSS / 字体、SVG、VML）",
+  "highFidelityBadge": "高保真模式"
 }

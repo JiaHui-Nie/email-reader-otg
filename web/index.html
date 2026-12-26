@@ -104,6 +104,7 @@
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
     .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
     .tools .hint { color: #8996a8; font-size: 12px; }
+    .tools .fidelity-badge { background: #e9f6ee; color: #1f7a48; border: 1px solid #b9e2c9; border-radius: 5px; padding: 3px 8px; }
     pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
     pre a { color: #1f5da1; }
     iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
@@ -572,6 +573,7 @@ function renderSettingsCard() {
     field(t('maxAttachmentMb'), 'cfgMaxAttachmentMb', acc.max_attachment_mb, '50'),
     field(t('timeout'), 'cfgTimeout', acc.timeout, '30'),
     selectField(t('remoteImages'), 'cfgRemoteImages', acc.load_remote_images === true ? 'true' : 'false', [['false', t('remoteImagesNo')], ['true', t('yes')]]),
+    selectField(t('highFidelity'), 'cfgHighFidelity', acc.high_fidelity === true ? 'true' : 'false', [['false', t('highFidelityNo')], ['true', t('highFidelityYes')]]),
     selectField(t('idle'), 'cfgIdle', acc.idle === true ? 'true' : 'false', [['false', t('idleNo')], ['true', t('idleYes')]])
   );
   card.append(grid2);
@@ -658,7 +660,7 @@ function linkHref(value) {
   } catch (_) {}
   return '';
 }
-function safeHtmlDetailed(html, images = [], allowRemote = false) {
+function safeHtmlDetailed(html, images = [], allowRemote = false, highFidelity = false) {
   // The template's owner document has no browsing context. Parse the full document there
   // so head/body attributes survive without loading resources or running mail scripts.
   const template = document.createElement('template');
@@ -668,11 +670,22 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
   const allowed = new Set('HTML HEAD BODY TITLE STYLE A ABBR ADDRESS ARTICLE B BDI BDO BLOCKQUOTE BR CAPTION CENTER CODE COL COLGROUP DD DEL DIV DL DT EM FIGCAPTION FIGURE FONT FOOTER H1 H2 H3 H4 H5 H6 HEADER HR I IMG INS LI MAIN MARK OL P PRE S SECTION SMALL SPAN STRIKE STRONG SUB SUP TABLE TBODY TD TFOOT TH THEAD TR U UL WBR'.split(' '));
   const discard = new Set('SCRIPT IFRAME FRAME FRAMESET OBJECT EMBED SVG MATH FORM INPUT BUTTON TEXTAREA SELECT LINK META BASE TEMPLATE NOSCRIPT'.split(' '));
   const attributes = new Set('class id title style align valign dir lang width height bgcolor background color face size border bordercolor cellpadding cellspacing colspan rowspan hspace vspace nowrap rules frame start type value media'.split(' '));
+  // High-fidelity mode keeps inline SVG (static shapes only) and Outlook VML markup.
+  const svgTags = new Set('SVG G PATH CIRCLE ELLIPSE RECT LINE POLYLINE POLYGON TEXT TSPAN DEFS LINEARGRADIENT RADIALGRADIENT STOP CLIPPATH MASK PATTERN SYMBOL USE IMAGE TITLE DESC MARKER'.split(' '));
+  const svgAttributes = new Set('xmlns xmlns:xlink viewbox width height x y x1 y1 x2 y2 cx cy r rx ry dx dy d points fill fill-opacity fill-rule stroke stroke-width stroke-opacity stroke-linecap stroke-linejoin stroke-dasharray stroke-dashoffset stroke-miterlimit opacity transform offset stop-color stop-opacity gradientunits gradienttransform spreadmethod patternunits patterncontentunits patterntransform clippathunits maskunits clip-path clip-rule mask filter id class style font-size font-family font-weight font-style text-anchor dominant-baseline alignment-baseline baseline-shift letter-spacing preserveaspectratio version role aria-hidden focusable marker-start marker-mid marker-end color display visibility overflow vector-effect shape-rendering image-rendering text-decoration rotate textlength lengthadjust startoffset method spacing href xlink:href'.split(' '));
   const dataImage = /^data:image\/(?:png|jpeg|gif|webp|bmp|avif|x-icon|vnd\.microsoft\.icon);base64,[a-z0-9+/=\s]+$/i;
   const contentIds = new Map(), locations = new Map();
   function decode(value) { try { return decodeURIComponent(value); } catch (_) { return value; } }
   function cidKey(value) { return decode(value).trim().replace(/^<|>$/g, '').toLowerCase(); }
   function locationKey(value) { try { return new URL(value, 'https://email.invalid/').href; } catch (_) { return value; } }
+  function remoteUrl(value) {
+    value = (value || '').trim();
+    try {
+      const url = new URL(value.startsWith('//') ? 'https:' + value : value);
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+    } catch (_) {}
+    return '';
+  }
   for (const image of images) {
     if (!dataImage.test(image.data_url)) continue;
     if (image.content_id) contentIds.set(cidKey(image.content_id), image.data_url);
@@ -684,14 +697,18 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
     const embedded = locations.get(locationKey(value));
     if (embedded) return embedded;
     if (dataImage.test(value)) return value;
-    try {
-      const url = new URL(value.startsWith('//') ? 'https:' + value : value);
-      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
-        if (!allowRemote) { blockedRemote += 1; return ''; }
-        return url.href;
-      }
-    } catch (_) {}
+    const remote = remoteUrl(value);
+    if (remote) {
+      if (!allowRemote) { blockedRemote += 1; return ''; }
+      return remote;
+    }
     return '';
+  }
+  // Web fonts may be fetched in high-fidelity mode; data: fonts stay local.
+  function fontSource(value) {
+    value = (value || '').trim();
+    if (/^data:(?:font\/|application\/(?:font|x-font))[a-z0-9.+-]*;base64,[a-z0-9+/=\s]+$/i.test(value)) return value;
+    return remoteUrl(value);
   }
   function cleanDeclarations(style) {
     const result = mail.createElement('span').style;
@@ -710,7 +727,31 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
     }
     return result.cssText;
   }
+  // Font descriptors (src) are not element properties, so @font-face is serialized directly.
+  function cleanFontFace(style) {
+    const parts = [];
+    for (const property of Array.from(style)) {
+      if (!['font-family', 'src', 'font-weight', 'font-style', 'font-display', 'unicode-range'].includes(property)) continue;
+      let value = style.getPropertyValue(property);
+      if (/\\|\/\*|expression\s*\(/i.test(value)) continue;
+      value = value.replace(/\burl\(\s*(?:"([^"]*)"|'([^']*)'|([^)]*))\s*\)/gi, (_, double, single, bare) => {
+        const source = fontSource(double ?? single ?? bare);
+        return source ? `url("${source}")` : 'none';
+      });
+      if (value.trim()) parts.push(`${property}:${value}`);
+    }
+    return parts.join(';');
+  }
   function cleanStylesheet(css) {
+    let imports = [];
+    if (highFidelity) {
+      // Constructed sheets ignore @import; surface remote imports as <link> elements instead.
+      css = css.replace(/@import\s+(?:url\(\s*)?(?:"([^"]*)"|'([^']*)'|([^)\s;]+))(?:\s*\))?\s*[^;]*;/gi, (_, double, single, bare) => {
+        const href = remoteUrl(double ?? single ?? bare);
+        if (href) imports.push(href);
+        return '';
+      });
+    }
     const sheet = new CSSStyleSheet();
     // Constructed sheets ignore @import and never load external stylesheets.
     sheet.replaceSync(css);
@@ -720,16 +761,22 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
           const declarations = cleanDeclarations(rule.style);
           return declarations ? `${rule.selectorText}{${declarations}}` : '';
         }
+        if (rule.type === CSSRule.FONT_FACE_RULE) {
+          if (!highFidelity) return '';
+          const declarations = cleanFontFace(rule.style);
+          return declarations ? `@font-face{${declarations}}` : '';
+        }
         if (rule.type === CSSRule.MEDIA_RULE) return `@media ${rule.conditionText}{${rules(rule.cssRules)}}`;
         if (rule.type === CSSRule.SUPPORTS_RULE) return `@supports ${rule.conditionText}{${rules(rule.cssRules)}}`;
         return '';
       }).join('\n');
     }
     // Style elements are serialized as raw text; a CSS string must not close the tag.
-    return rules(sheet.cssRules).replace(/</g, '\\3c ');
+    return {css: rules(sheet.cssRules).replace(/</g, '\\3c '), imports};
   }
   function cleanAttributes(element) {
     for (const attr of Array.from(element.attributes)) {
+      if (highFidelity && /^xmlns(?::|$)/i.test(attr.name)) continue;
       if (!attributes.has(attr.name)) element.removeAttribute(attr.name);
     }
     if (element.hasAttribute('style')) {
@@ -743,10 +790,111 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
       else element.removeAttribute('background');
     }
   }
+  function cleanSvg(svg) {
+    function walk(node) {
+      for (const child of Array.from(node.childNodes)) {
+        if (child.nodeType === Node.COMMENT_NODE) { child.remove(); continue; }
+        if (child.nodeType !== Node.ELEMENT_NODE) continue;
+        const tag = child.tagName.toUpperCase();
+        // foreignObject, scripts and styles inside SVG stay removed in every mode.
+        if (!svgTags.has(tag) || tag === 'SCRIPT' || tag === 'FOREIGNOBJECT' || tag === 'STYLE') { child.remove(); continue; }
+        for (const attr of Array.from(child.attributes)) {
+          const name = attr.name.toLowerCase();
+          if (name.startsWith('on')) { child.removeAttribute(attr.name); continue; }
+          if (name === 'style') {
+            const css = cleanDeclarations(child.style);
+            if (css) child.setAttribute('style', css); else child.removeAttribute('style');
+            continue;
+          }
+          if (name === 'href' || name === 'xlink:href') {
+            const raw = attr.value.trim();
+            if (tag === 'IMAGE') {
+              if (!child.hasAttribute('href') || name === 'href') {
+                const source = imageSource(raw);
+                if (source) child.setAttribute('href', source); else child.removeAttribute('href');
+                if (child.hasAttribute('xlink:href')) child.removeAttribute('xlink:href');
+              }
+              continue;
+            }
+            if (raw.startsWith('#')) continue;
+            child.removeAttribute(attr.name); continue;
+          }
+          if (!svgAttributes.has(name)) child.removeAttribute(attr.name);
+        }
+        if (tag === 'USE' || tag === 'IMAGE') { child.replaceChildren(); continue; }
+        walk(child);
+      }
+    }
+    walk(svg);
+    for (const attr of Array.from(svg.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name === 'style') {
+        const css = cleanDeclarations(svg.style);
+        if (css) svg.setAttribute('style', css); else svg.removeAttribute('style');
+        continue;
+      }
+      if (name === 'href' || name === 'xlink:href') { svg.removeAttribute(attr.name); continue; }
+      if (!svgAttributes.has(name)) svg.removeAttribute(attr.name);
+    }
+  }
+  // VML / Office namespace elements are inert in modern browsers; keeping them with
+  // sanitized attributes preserves the author's markup inside conditional comments.
+  const vmlAttributes = new Set('class id title style href src alt fillcolor strokecolor strokeweight coordsize coordorigin path type adj filled opacity color colors angle arcsize arc startangle endangle from to points target shape spid button relid allowincell ext name src href wrap'.split(' '));
+  function cleanVml(element) {
+    for (const attr of Array.from(element.attributes)) {
+      const name = attr.name.toLowerCase();
+      if (name.startsWith('on')) { element.removeAttribute(attr.name); continue; }
+      if (name.startsWith('xmlns')) continue;
+      if (name === 'style') {
+        const css = cleanDeclarations(element.style);
+        if (css) element.setAttribute('style', css); else element.removeAttribute('style');
+        continue;
+      }
+      if (name === 'src' || name.endsWith(':src')) {
+        const source = imageSource(attr.value);
+        if (source) element.setAttribute(attr.name, source); else element.removeAttribute(attr.name);
+        continue;
+      }
+      if (name === 'href' || name.endsWith(':href')) {
+        const raw = attr.value.trim();
+        if (raw.startsWith('#')) continue;
+        const link = linkHref(raw);
+        if (link) element.setAttribute(attr.name, link); else element.removeAttribute(attr.name);
+        continue;
+      }
+      if (!vmlAttributes.has(name) && !vmlAttributes.has(name.replace(/^[a-z]+:/, ''))) element.removeAttribute(attr.name);
+    }
+  }
+  function conditionalComment(value) {
+    return /^\s*(?:\[if\b|<!(?:\[endif\])|\[endif\])/i.test(value || '');
+  }
   function clean(parent) {
     for (const child of Array.from(parent.childNodes)) {
-      if (child.nodeType === Node.COMMENT_NODE) { child.remove(); continue; }
+      if (child.nodeType === Node.COMMENT_NODE) {
+        // Keep Outlook conditional comments intact so MSO-only and fallback branches stay separate.
+        if (highFidelity && conditionalComment(child.nodeValue)) continue;
+        child.remove(); continue;
+      }
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
+      const tagName = child.tagName.toUpperCase();
+      if (highFidelity && tagName === 'LINK') {
+        const rel = (child.getAttribute('rel') || '').trim().toLowerCase();
+        const href = remoteUrl(child.getAttribute('href'));
+        const media = (child.getAttribute('media') || '').trim();
+        if (rel === 'stylesheet' && href) {
+          for (const attr of Array.from(child.attributes)) child.removeAttribute(attr.name);
+          child.setAttribute('rel', 'stylesheet');
+          child.setAttribute('href', href);
+          if (/^[a-z0-9 ,.-]+$/i.test(media)) child.setAttribute('media', media);
+        } else child.remove();
+        continue;
+      }
+      if (highFidelity && tagName === 'SVG') { cleanSvg(child); continue; }
+      if (highFidelity && /^(?:V|O|W):/.test(tagName)) {
+        clean(child);
+        cleanVml(child);
+        continue;
+      }
       if (discard.has(child.tagName)) { child.remove(); continue; }
       if (child.tagName === 'IMG') {
         const before = blockedRemote;
@@ -769,8 +917,16 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
         continue;
       }
       const link = child.tagName === 'A' ? linkHref(child.getAttribute('href')) : '';
-      if (child.tagName === 'STYLE') child.textContent = cleanStylesheet(child.textContent);
-      else clean(child);
+      if (child.tagName === 'STYLE') {
+        const cleaned = cleanStylesheet(child.textContent);
+        child.textContent = cleaned.css;
+        for (const href of cleaned.imports) {
+          const styleLink = mail.createElement('link');
+          styleLink.setAttribute('rel', 'stylesheet');
+          styleLink.setAttribute('href', href);
+          child.parentNode.insertBefore(styleLink, child);
+        }
+      } else clean(child);
       cleanAttributes(child);
       if (link) {
         child.setAttribute('href', link);
@@ -785,14 +941,16 @@ function safeHtmlDetailed(html, images = [], allowRemote = false) {
   // and browser defaults, including table spacing, image dimensions and body margins.
   const policy = mail.createElement('meta');
   policy.httpEquiv = 'Content-Security-Policy';
-  policy.content = "default-src 'none'; img-src " + (allowRemote ? 'data: http: https:' : 'data:') + "; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+  policy.content = "default-src 'none'; img-src " + (allowRemote ? 'data: http: https:' : 'data:')
+    + "; style-src 'unsafe-inline'" + (highFidelity ? ' http: https:; font-src http: https:' : '')
+    + "; form-action 'none'; base-uri 'none'";
   const charset = mail.createElement('meta'); charset.setAttribute('charset', 'utf-8');
   const referrer = mail.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer';
   mail.head.prepend(charset, policy, referrer);
   return {html: '<!doctype html>' + mail.documentElement.outerHTML, blocked: blockedRemote};
 }
-function safeHtml(html, images = [], allowRemote = false) {
-  return safeHtmlDetailed(html, images, allowRemote).html;
+function safeHtml(html, images = [], allowRemote = false, highFidelity = false) {
+  return safeHtmlDetailed(html, images, allowRemote, highFidelity).html;
 }
 function plainTextNode(text) {
   const pre = node('pre');
@@ -942,6 +1100,7 @@ function showMessage(message, mode) {
   plain.type = html.type = remoteButton.type = 'button';
   plain.hidden = !message.text; html.hidden = !message.html; remoteButton.hidden = true;
   const allowRemote = message.load_remote_images === true || sessionRemoteImages;
+  const highFidelity = message.high_fidelity === true;
   remoteButton.addEventListener('click', () => { sessionRemoteImages = true; showMessage(lastMessage, messageMode); });
   function view(m) {
     messageMode = m;
@@ -949,7 +1108,7 @@ function showMessage(message, mode) {
     content.replaceChildren();
     plain.classList.toggle('active', m === 'text'); html.classList.toggle('active', m === 'html');
     if (m === 'html') {
-      const cleaned = safeHtmlDetailed(message.html, message.images, allowRemote);
+      const cleaned = safeHtmlDetailed(message.html, message.images, allowRemote, highFidelity);
       remoteButton.hidden = allowRemote || !cleaned.blocked;
       remoteButton.textContent = t('loadRemoteImages', {n: cleaned.blocked});
       const frame = document.createElement('iframe');
@@ -969,6 +1128,7 @@ function showMessage(message, mode) {
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
   tools.append(plain, html, remoteButton, node('span', 'hint', t(allowRemote ? 'readerHint' : 'readerHintNoRemote')));
+  if (highFidelity) tools.append(node('span', 'hint fidelity-badge', t('highFidelityBadge')));
   $('reader').append(heading, metadata, tools, findBar, content);
   if (message.attachments && message.attachments.length) {
     const box = node('div', ''); box.id = 'attachments';
