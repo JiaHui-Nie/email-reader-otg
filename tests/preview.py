@@ -34,6 +34,29 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        if self.path.startswith('/api/i18n/'):
+            name = self.path[len('/api/i18n/'):]
+            i18n_dir = ROOT / 'web' / 'i18n'
+            if name == 'manifest':
+                target = i18n_dir / 'manifest.json'
+            elif re.fullmatch(r'[A-Za-z0-9_-]+', name):
+                try:
+                    codes = [entry.get('code') for entry in json.loads((i18n_dir / 'manifest.json').read_text(encoding='utf-8'))]
+                except (OSError, ValueError):
+                    codes = []
+                target = i18n_dir / (name + '.json') if name in codes else None
+            else:
+                target = None
+            if target is None or not target.is_file():
+                self.send_error(404)
+                return
+            body = target.read_bytes()
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/json; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path not in ('/tests/html_preview.html', '/web/index.html'):
             self.send_error(404)
             return

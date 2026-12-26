@@ -61,6 +61,7 @@ open_browser = true
 - `email.exe` / `email`：对应操作系统和 CPU 架构构建的程序，Windows EXE 不能直接用于 Linux、macOS。
 - 根目录的 `config.ini`：配置模板，构建时自动复制到程序同目录；已有的运行配置会保留。
 - `web/index.html`：本地网页，须随程序保留 `web` 目录。
+- `web/i18n/`：界面语言包。`manifest.json` 列出可用语言，每种语言对应一个 JSON 文件（键名与网页文案一一对应）；新增语言只需添加 JSON 并在清单登记，无需修改 C++ 或 HTML。网页默认按浏览器语言自动选择，可在「设置 → 本地服务 → 界面语言」中切换，偏好保存在当前浏览器。
 - `src/`：C++ 源代码。
 - `third_party/`：固定版本的 cpp-httplib 0.18.3、nlohmann/json 3.11.3，均为 MIT 许可证；另附 libcurl 许可证。
 - `CMakeLists.txt`：统一构建入口，已替代 `build.bat`。

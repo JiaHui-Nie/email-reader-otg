@@ -497,9 +497,18 @@ def run(executable):
                 assert data['configured'] is False
                 assert request(http_port, '/')[0] == 200
                 assert request(http_port, '/api/refresh', 'POST')[0] == 503
+                status, manifest = request(http_port, '/api/i18n/manifest')
+                assert status == 200 and isinstance(manifest, list) and manifest, (status, manifest)
+                codes = [entry['code'] for entry in manifest]
+                assert 'zh-CN' in codes and 'en' in codes, manifest
+                for code in codes:
+                    status, pack = request(http_port, '/api/i18n/' + code)
+                    assert status == 200 and 'appTitle' in pack and 'inbox' in pack and 'languageAuto' in pack, (code, status, pack)
+                assert request(http_port, '/api/i18n/unknown')[0] == 404
+                assert request(http_port, '/api/i18n/zh-CN.json')[0] == 404
             finally:
                 stop(process)
-        print('PASS: missing credentials still serve the setup page')
+        print('PASS: missing credentials still serve the setup page; i18n manifest and packs served with whitelist validation')
 
         base_searches = state.searches
         state.search_delay = 2.0

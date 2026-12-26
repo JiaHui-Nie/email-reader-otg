@@ -1,3 +1,5 @@
+#include <cctype>
+#include <set>
 #include "imap.hpp"
 #include "platform.hpp"
 #include "../third_party/httplib.h"
@@ -120,6 +122,22 @@ int run(const std::vector<fs::path>& arguments) {
     }
     auto config = loadConfig(configPath);
     auto page = readFile(directory / "web" / "index.html");
+    auto i18nDir = directory / "web" / "i18n";
+    Json i18nManifest = Json::array();
+    std::set<std::string> i18nCodes;
+    try {
+        i18nManifest = Json::parse(readFile(i18nDir / "manifest.json"));
+        for (const auto& entry : i18nManifest) {
+            if (!entry.is_object() || !entry.contains("code") || !entry["code"].is_string()) continue;
+            auto code = entry["code"].get<std::string>();
+            if (code.empty() || code.size() > 32) continue;
+            bool valid = true;
+            for (unsigned char c : code) if (!std::isalnum(c) && c != '-' && c != '_') valid = false;
+            if (valid) i18nCodes.insert(std::move(code));
+        }
+    } catch (const std::exception& e) {
+        log("WARN", "Cannot read i18n manifest: " + redact(redact(e.what(), config.password), config.proxy));
+    }
     MailService service(config);
     httplib::Server server;
     server.new_task_queue = [] { return new httplib::ThreadPool(4); };
@@ -154,6 +172,17 @@ int run(const std::vector<fs::path>& arguments) {
         response.set_content(page, "text/html; charset=utf-8");
     });
     server.Get("/favicon.ico", [](const httplib::Request&, httplib::Response& response) { response.status = 204; });
+    server.Get("/api/i18n/manifest", [&](const httplib::Request&, httplib::Response& response) { respond(response, i18nManifest); });
+    server.Get(R"(/api/i18n/([A-Za-z0-9_-]+))", [&](const httplib::Request& request, httplib::Response& response) {
+        auto code = request.matches[1].str();
+        try {
+            if (!i18nCodes.count(code)) { respond(response, {{"error", "Unknown language"}}, 404); return; }
+            respond(response, Json::parse(readFile(i18nDir / (code + ".json"))));
+        } catch (const std::exception& e) {
+            log("ERROR", "Cannot read i18n pack " + code + ": " + redact(redact(e.what(), config.password), config.proxy));
+            respond(response, {{"error", "Cannot read language pack"}}, 500);
+        }
+    });
     server.Get("/api/messages", [&](const httplib::Request&, httplib::Response& response) { respond(response, service.snapshot()); });
     server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
         try {
