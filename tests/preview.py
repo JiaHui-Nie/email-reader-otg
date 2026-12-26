@@ -30,7 +30,8 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             elif path == '/test-requests':
                 data = self.server.forbidden
             else:
-                data = {'configured': False, 'total': 0, 'max_messages': 50, 'messages': []}
+                data = {'configured': True, 'total': 3, 'max_messages': 20, 'messages': [],
+                        'account': 'demo@example.test', 'mailbox': 'INBOX', 'last_success': '2026-12-26 10:00:00'}
             body = json.dumps(data).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
