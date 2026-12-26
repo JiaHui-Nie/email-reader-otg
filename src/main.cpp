@@ -17,7 +17,7 @@ inline Json accountJson(const Config& c) {
             {"mailbox", c.mailbox}, {"server", c.server}, {"port", c.imapPort},
             {"security", c.security}, {"proxy", c.proxy},
             {"refresh_interval", c.refreshSeconds}, {"max_messages", c.maxMessages},
-            {"max_message_mb", c.maxMessageMb}, {"timeout", c.timeoutSeconds},
+            {"max_message_mb", c.maxMessageMb}, {"max_attachment_mb", c.maxAttachmentMb}, {"timeout", c.timeoutSeconds},
             {"load_remote_images", c.loadRemoteImages}, {"idle", c.idle},
             {"high_fidelity", c.highFidelity}, {"ready", c.ready()}};
 }
@@ -226,21 +226,68 @@ public:
         if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
         auto scoped = state->scopedConfig(mailbox.empty() ? state->config.mailbox : mailbox);
         log("INFO", "Reading message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
-        auto raw = fetchMessage(scoped, uid);
-        FetchRecord record;
-        record.uid = uid; record.literal = raw;
-        auto item = itemJson(makeMailItem(record));
+        auto parts = fetchBodyStructure(scoped, uid);
+        if (parts.empty()) throw std::runtime_error("Message has no readable body parts");
+        auto bodyLimit = static_cast<std::uint64_t>(scoped.maxMessageMb) * 1024 * 1024;
+        std::uint64_t planned = 0;
+        std::vector<std::string> sections;
+        for (const auto& part : parts) {
+            if (!part.bodyText && !part.inlineImage) continue;
+            // Attachment octets are excluded: max_message_mb only limits what is downloaded to read.
+            if (part.size > bodyLimit || planned > bodyLimit - part.size)
+                throw std::runtime_error("Message body and inline images exceed max_message_mb in config.ini");
+            planned += part.size;
+            sections.push_back(part.section);
+        }
+        auto headerRaw = fetchHeaderFields(scoped, uid);
+        auto literals = fetchPartLiterals(scoped, uid, sections, static_cast<std::size_t>(bodyLimit));
         MessageBody body;
-        extractMime(raw, body);
+        buildMessageBody(parts, literals, body);
+        auto attachments = Json::array();
+        for (const auto& part : parts) {
+            if (!part.attachment) continue;
+            attachments.push_back({{"part", part.section},
+                                   {"filename", part.filename.empty() ? "attachment" : part.filename},
+                                   {"size", part.size}, {"content_type", part.mediaType}});
+        }
+        FetchRecord record;
+        record.uid = uid;
+        record.literal = headerRaw;
+        auto item = itemJson(makeMailItem(record));
         item["text"] = body.text;
         item["html"] = body.html;
-        item["attachments"] = body.attachments;
+        item["attachments"] = std::move(attachments);
         item["load_remote_images"] = scoped.loadRemoteImages;
         item["high_fidelity"] = scoped.highFidelity;
         item["images"] = Json::array();
         for (const auto& image : body.images)
             item["images"].push_back({{"content_id", image.contentId}, {"location", image.location}, {"data_url", image.dataUrl}});
         return item;
+    }
+    struct Attachment {
+        std::string filename, contentType, data;
+    };
+    Attachment attachment(const std::string& section, const std::string& mailbox, std::uint64_t uid, const std::string& partId) const {
+        auto* state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        if (!state->config.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto scoped = state->scopedConfig(mailbox.empty() ? state->config.mailbox : mailbox);
+        auto parts = fetchBodyStructure(scoped, uid);
+        auto found = std::find_if(parts.begin(), parts.end(), [&](const MimePart& part) {
+            return part.attachment && part.section == partId;
+        });
+        if (found == parts.end()) throw std::runtime_error("Attachment not found; reopen the message");
+        auto limit = static_cast<std::uint64_t>(scoped.maxAttachmentMb) * 1024 * 1024;
+        if (found->size > limit) throw std::runtime_error("Attachment exceeds max_attachment_mb in config.ini");
+        log("INFO", "Downloading attachment " + found->section + " of UID " + std::to_string(uid) + " (" + std::to_string(found->size) + " bytes)");
+        Attachment result;
+        result.filename = found->filename.empty() ? "attachment" : found->filename;
+        static const std::regex safeType(R"(^[a-z0-9][a-z0-9.+-]*/[a-z0-9][a-z0-9.+-]*$)");
+        result.contentType = std::regex_match(found->mediaType, safeType) && found->mediaType != "text/html" &&
+            found->mediaType != "application/xhtml+xml" && found->mediaType != "image/svg+xml"
+            ? found->mediaType : "application/octet-stream";
+        result.data = decodeTransferEncoding(fetchAttachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
+        return result;
     }
 };
 
@@ -337,6 +384,25 @@ int run(const std::vector<fs::path>& arguments) {
             auto uid = std::stoull(request.matches[1].str());
             if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
             respond(response, service.message(defaultSection(request), request.get_param_value("mailbox"), uid));
+        } catch (const std::exception& e) {
+            auto error = config.redactAll(e.what());
+            log("ERROR", error);
+            respond(response, {{"error", error}}, 502);
+        }
+    });
+    server.Get(R"(/api/attachment/([0-9]{1,10})/([0-9]+(?:\.[0-9]+)*))", [&](const httplib::Request& request, httplib::Response& response) {
+        try {
+            auto uid = std::stoull(request.matches[1].str());
+            if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
+            auto file = service.attachment(defaultSection(request), request.get_param_value("mailbox"), uid, request.matches[2].str());
+            auto ascii = file.filename;
+            for (auto& c : ascii) {
+                auto byte = static_cast<unsigned char>(c);
+                if (byte < 0x20 || byte > 0x7e || c == '"' || c == '\\' || c == ';') c = '_';
+            }
+            if (ascii.empty()) ascii = "attachment";
+            response.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + urlEncode(file.filename));
+            response.set_content(file.data, file.contentType);
         } catch (const std::exception& e) {
             auto error = config.redactAll(e.what());
             log("ERROR", error);

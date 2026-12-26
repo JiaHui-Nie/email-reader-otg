@@ -107,7 +107,9 @@
     pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
     pre a { color: #1f5da1; }
     iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
-    #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; }
+    #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .attachment-link { display: inline-flex; align-items: center; gap: 4px; padding: 5px 10px; border: 1px solid #dfe6ef; border-radius: 7px; background: #f6f9fd; color: #1f5da1; text-decoration: none; font-size: 12px; max-width: 100%; overflow-wrap: anywhere; }
+    .attachment-link:hover { background: #e8f1fc; border-color: #b9d0ec; }
     [hidden] { display: none !important; }
     @media(max-width: 800px) { main { grid-template-columns: 1fr; margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #list { max-height: 34vh; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
 
@@ -567,6 +569,7 @@ function renderSettingsCard() {
     field(t('refreshInterval'), 'cfgInterval', acc.refresh_interval, '30'),
     field(t('maxMessages'), 'cfgMaxMessages', acc.max_messages, '50'),
     field(t('maxMb'), 'cfgMaxMb', acc.max_message_mb, '20'),
+    field(t('maxAttachmentMb'), 'cfgMaxAttachmentMb', acc.max_attachment_mb, '50'),
     field(t('timeout'), 'cfgTimeout', acc.timeout, '30'),
     selectField(t('remoteImages'), 'cfgRemoteImages', acc.load_remote_images === true ? 'true' : 'false', [['false', t('remoteImagesNo')], ['true', t('yes')]]),
     selectField(t('idle'), 'cfgIdle', acc.idle === true ? 'true' : 'false', [['false', t('idleNo')], ['true', t('idleYes')]])
@@ -890,6 +893,12 @@ function injectIframeFindStyle(doc) {
   style.textContent = 'mark.mail-find{background:#ffe27a;color:inherit;padding:0;border-radius:2px}mark.mail-find.current{background:#ff9f43}';
   doc.head.append(style);
 }
+function formatBytes(n) {
+  if (!n) return '';
+  if (n < 1024) return n + ' B';
+  if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
+  return (n / 1024 / 1024).toFixed(1).replace(/\.0$/, '') + ' MB';
+}
 function showMessage(message, mode) {
   lastMessage = message;
   messageMode = mode || (message.text ? 'text' : message.html ? 'html' : 'text');
@@ -961,7 +970,28 @@ function showMessage(message, mode) {
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
   tools.append(plain, html, remoteButton, node('span', 'hint', t(allowRemote ? 'readerHint' : 'readerHintNoRemote')));
   $('reader').append(heading, metadata, tools, findBar, content);
-  if (message.attachments.length) { const attachments = node('div', '', t('attachments') + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
+  if (message.attachments && message.attachments.length) {
+    const box = node('div', ''); box.id = 'attachments';
+    box.append(node('span', '', t('attachments')));
+    for (const att of message.attachments) {
+      const legacy = typeof att === 'string';
+      const part = legacy ? '1' : att.part;
+      const name = legacy ? att : (att.filename || 'attachment');
+      const size = legacy ? '' : formatBytes(att.size);
+      const params = new URLSearchParams();
+      const acc = activeAccount();
+      if (acc && acc.section) params.set('section', acc.section);
+      if (activeFolder) params.set('mailbox', activeFolder);
+      const link = document.createElement('a');
+      link.className = 'attachment-link';
+      link.href = '/api/attachment/' + encodeURIComponent(message.uid) + '/' + encodeURIComponent(part) + '?' + params.toString();
+      link.setAttribute('download', name);
+      link.title = t('downloadAttachment');
+      link.textContent = name + (size ? ' · ' + size : '');
+      box.append(link);
+    }
+    $('reader').append(box);
+  }
   view(messageMode);
 }
 async function openMail(uid) {

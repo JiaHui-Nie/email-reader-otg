@@ -255,13 +255,41 @@ struct FetchRecord {
     bool seen = false;
     std::string literal;
     bool hasLiteral = false;
+    std::map<std::string, std::string> literals;
+    std::string bodyStructure;
 };
+inline std::string balancedParens(const std::string& text, std::size_t open) {
+    if (open >= text.size() || text[open] != '(') return "";
+    int depth = 0;
+    bool quoted = false;
+    std::string out;
+    for (std::size_t i = open; i < text.size(); ++i) {
+        char c = text[i];
+        if (quoted) {
+            out += c;
+            if (c == '\\' && i + 1 < text.size()) { out += text[++i]; continue; }
+            if (c == '"') quoted = false;
+            continue;
+        }
+        if (c == '"') { quoted = true; out += c; continue; }
+        if (c == '(') ++depth;
+        else if (c == ')') {
+            --depth;
+            out += c;
+            if (depth == 0) return out;
+            continue;
+        }
+        out += c;
+    }
+    return "";
+}
 inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
     static const std::regex fetchStart(R"(^\* [0-9]+ FETCH \()", std::regex::icase);
     static const std::regex literalEnd(R"(\{([0-9]+)\+?\}$)");
     static const std::regex uidPattern(R"((?:^|[ (])UID ([0-9]+)(?:[ )]|$))", std::regex::icase);
     static const std::regex sizePattern(R"(RFC822\.SIZE ([0-9]+))", std::regex::icase);
     static const std::regex flagsPattern(R"(FLAGS \(([^)]*)\))", std::regex::icase);
+    static const std::regex bodySectionPattern(R"(BODY\[([0-9]+(?:\.[0-9]+)*)\])", std::regex::icase);
     std::vector<FetchRecord> records;
     std::size_t pos = 0;
     while (pos < raw.size()) {
@@ -272,17 +300,26 @@ inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
         pos = std::min(raw.size(), lineEnd + 1);
         if (!std::regex_search(line, fetchStart)) continue;
         FetchRecord record;
-        std::string metadata;
+        std::string metadata, segment;
         while (true) {
             metadata += line + ' ';
+            segment += line + ' ';
             std::smatch literal;
             if (!std::regex_search(line, literal, literalEnd)) break;
             auto length = std::stoull(literal[1].str());
             if (length > raw.size() - pos) throw std::runtime_error("Truncated IMAP FETCH response");
+            auto value = raw.substr(pos, static_cast<std::size_t>(length));
+            // Numeric BODY[section] items are paired with literals in wire order.
+            std::string section;
+            for (auto it = std::sregex_iterator(segment.begin(), segment.end(), bodySectionPattern); it != std::sregex_iterator(); ++it)
+                section = (*it)[1].str();
+            if (section.empty() && lower(segment).find("body[header.fields") != std::string::npos) section = "HEADER";
+            if (!section.empty()) record.literals[section] = value;
             if (!record.hasLiteral) {
-                record.literal = raw.substr(pos, static_cast<std::size_t>(length));
+                record.literal = std::move(value);
                 record.hasLiteral = true;
             }
+            segment.clear();
             pos += static_cast<std::size_t>(length);
             lineEnd = raw.find('\n', pos);
             if (lineEnd == std::string::npos) lineEnd = raw.size();
@@ -294,7 +331,16 @@ inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
         if (std::regex_search(metadata, match, uidPattern)) record.uid = std::stoull(match[1].str());
         if (std::regex_search(metadata, match, sizePattern)) record.size = std::stoull(match[1].str());
         if (std::regex_search(metadata, match, flagsPattern)) record.seen = lower(match[1].str()).find("\\seen") != std::string::npos;
-        if (record.uid) records.push_back(std::move(record));
+        auto lowerMeta = lower(metadata);
+        auto found = lowerMeta.find("bodystructure");
+        if (found != std::string::npos) {
+            auto open = metadata.find('(', found + 13);
+            if (open != std::string::npos) record.bodyStructure = balancedParens(metadata, open);
+        }
+        // A single-UID FETCH only returns data for the requested message. The
+        // UID is accepted in either direction because libcurl may finish a
+        // short literal before reading the trailing metadata that follows it.
+        if (record.uid || record.hasLiteral) records.push_back(std::move(record));
     }
     return records;
 }
@@ -343,7 +389,8 @@ inline Inbox fetchHeadersForIds(const Config& config, std::vector<std::uint64_t>
     std::string set;
     for (auto uid : ids) { if (!set.empty()) set += ','; set += std::to_string(uid); }
     auto raw = requestImap(config, "UID FETCH " + set + " (UID FLAGS RFC822.SIZE BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])", 16 * 1024 * 1024);
-    for (const auto& record : parseFetch(raw)) if (record.hasLiteral) inbox.items.push_back(makeMailItem(record));
+    // A batch FETCH needs the UID to attribute each literal to its message.
+    for (const auto& record : parseFetch(raw)) if (record.hasLiteral && record.uid) inbox.items.push_back(makeMailItem(record));
     // UIDs returned by SEARCH can all disappear before FETCH runs; an empty
     // result is a valid inbox state rather than a failed refresh that keeps stale mail.
     std::sort(inbox.items.begin(), inbox.items.end(), [](const MailItem& a, const MailItem& b) { return a.uid > b.uid; });
@@ -369,6 +416,176 @@ inline Inbox fetchSearch(const Config& config, const std::string& query) {
     auto command = "UID SEARCH CHARSET UTF-8 OR OR OR SUBJECT " + quoted + " FROM " + quoted
                  + " TO " + quoted + " TEXT " + quoted;
     return fetchHeadersForIds(config, parseSearchIds(requestImap(config, command, 32 * 1024 * 1024)));
+}
+
+// ---- BODYSTRUCTURE parsing so reading a message only downloads body and inline image parts ----
+struct SExpr {
+    bool list = false;
+    std::string atom;
+    std::vector<SExpr> items;
+};
+inline void skipSExprSpaces(const std::string& raw, std::size_t& pos) {
+    while (pos < raw.size() && (raw[pos] == ' ' || raw[pos] == '\t' || raw[pos] == '\r' || raw[pos] == '\n')) ++pos;
+}
+inline SExpr parseSExpr(const std::string& raw, std::size_t& pos, int depth = 0) {
+    if (depth > 60) throw std::runtime_error("BODYSTRUCTURE nesting is too deep");
+    skipSExprSpaces(raw, pos);
+    if (pos >= raw.size()) throw std::runtime_error("Truncated BODYSTRUCTURE");
+    SExpr node;
+    if (raw[pos] == '(') {
+        ++pos;
+        node.list = true;
+        while (true) {
+            skipSExprSpaces(raw, pos);
+            if (pos >= raw.size()) throw std::runtime_error("Truncated BODYSTRUCTURE");
+            if (raw[pos] == ')') { ++pos; return node; }
+            node.items.push_back(parseSExpr(raw, pos, depth + 1));
+        }
+    }
+    if (raw[pos] == '"') {
+        ++pos;
+        while (pos < raw.size() && raw[pos] != '"') {
+            if (raw[pos] == '\\' && pos + 1 < raw.size()) { node.atom += raw[++pos]; ++pos; }
+            else node.atom += raw[pos++];
+        }
+        if (pos >= raw.size()) throw std::runtime_error("Truncated BODYSTRUCTURE string");
+        ++pos;
+        return node;
+    }
+    auto start = pos;
+    while (pos < raw.size() && raw[pos] != ' ' && raw[pos] != '\t' && raw[pos] != '\r' && raw[pos] != '\n' && raw[pos] != '(' && raw[pos] != ')') ++pos;
+    auto atom = raw.substr(start, pos - start);
+    if (lower(atom) != "nil") node.atom = std::move(atom);
+    return node;
+}
+inline std::string sAtom(const SExpr& node, std::size_t index) {
+    return index < node.items.size() && !node.items[index].list ? node.items[index].atom : "";
+}
+inline std::map<std::string, std::string> sParams(const SExpr& node) {
+    std::map<std::string, std::string> result;
+    if (!node.list) return result;
+    for (std::size_t i = 0; i + 1 < node.items.size(); i += 2) {
+        auto key = lower(node.items[i].atom);
+        if (!key.empty() && !node.items[i + 1].list) result[key] = node.items[i + 1].atom;
+    }
+    return result;
+}
+inline std::string paramString(const std::map<std::string, std::string>& params, const std::string& key) {
+    std::string fake = "x";
+    for (const auto& [name, value] : params) {
+        fake += "; " + name + "=\"";
+        for (char c : value) { if (c == '\\' || c == '"') fake += '\\'; fake += c; }
+        fake += '"';
+    }
+    return decodeHeader(mimeParameter(fake, key));
+}
+inline void classifyMimePart(MimePart& part) {
+    part.inlineImage = isInlineImageType(part.mediaType) &&
+        (!part.contentId.empty() || !part.location.empty() || part.disposition == "inline");
+    if (part.disposition == "attachment") part.attachment = true;
+    else if (part.inlineImage) part.attachment = false;
+    else if (part.mediaType == "text/plain" || part.mediaType == "text/html") {
+        if (!part.filename.empty() && part.disposition != "inline") part.attachment = true;
+        else part.bodyText = true;
+    } else part.attachment = true;
+}
+inline void collectBodyParts(const SExpr& node, const std::string& prefix, std::vector<MimePart>& out, int depth = 0) {
+    if (!node.list || node.items.empty() || depth > 30) return;
+    if (node.items[0].list) {
+        // multipart: leading lists are child bodies, then subtype and extension fields
+        std::size_t index = 0;
+        for (; index < node.items.size() && node.items[index].list; ++index) {
+            auto section = prefix.empty() ? std::to_string(index + 1) : prefix + "." + std::to_string(index + 1);
+            collectBodyParts(node.items[index], section, out, depth + 1);
+        }
+        return;
+    }
+    auto type = lower(sAtom(node, 0)), subtype = lower(sAtom(node, 1));
+    if (type.empty() || subtype.empty()) return;
+    MimePart part;
+    part.section = prefix.empty() ? "1" : prefix;
+    part.mediaType = type == "image" && subtype == "jpg" ? "image/jpeg" : type + "/" + subtype;
+    auto typeParams = node.items.size() > 2 ? sParams(node.items[2]) : std::map<std::string, std::string>{};
+    if (typeParams.count("charset")) part.charset = lower(typeParams["charset"]);
+    part.encoding = lower(sAtom(node, 5));
+    auto size = sAtom(node, 6);
+    try { part.size = size.empty() ? 0 : std::stoull(size); } catch (...) { part.size = 0; }
+    part.contentId = trim(sAtom(node, 3));
+    if (part.contentId.size() >= 2 && part.contentId.front() == '<' && part.contentId.back() == '>')
+        part.contentId = part.contentId.substr(1, part.contentId.size() - 2);
+    std::size_t extensionStart = 7;
+    if (type == "text") extensionStart = 8;
+    else if (part.mediaType == "message/rfc822") extensionStart = 10;
+    // body-ext-1part: md5, disposition, language, location (in that order).
+    const std::size_t dspIndex = extensionStart + 1, locIndex = extensionStart + 3;
+    if (node.items.size() > dspIndex && node.items[dspIndex].list) {
+        auto disposition = node.items[dspIndex];
+        part.disposition = lower(sAtom(disposition, 0));
+        if (disposition.items.size() > 1 && disposition.items[1].list) {
+            part.filename = paramString(sParams(disposition.items[1]), "filename");
+        }
+    }
+    if (part.filename.empty()) part.filename = paramString(typeParams, "filename");
+    if (part.filename.empty()) part.filename = paramString(typeParams, "name");
+    if (node.items.size() > locIndex) part.location = trim(sAtom(node, locIndex));
+    classifyMimePart(part);
+    out.push_back(std::move(part));
+}
+inline std::vector<MimePart> fetchBodyStructure(const Config& config, std::uint64_t uid) {
+    auto id = std::to_string(uid);
+    auto raw = requestImap(config, "UID FETCH " + id + " (UID BODYSTRUCTURE)", 2 * 1024 * 1024);
+    std::string structure;
+    for (const auto& record : parseFetch(raw))
+        if (!record.bodyStructure.empty() && (record.uid == uid || !record.uid)) { structure = record.bodyStructure; break; }
+    if (structure.empty()) throw std::runtime_error("Message no longer exists; refresh the inbox");
+    std::size_t pos = 0;
+    auto root = parseSExpr(structure, pos);
+    std::vector<MimePart> parts;
+    collectBodyParts(root, "", parts);
+    return parts;
+}
+inline std::string fetchHeaderFields(const Config& config, std::uint64_t uid) {
+    auto command = "UID FETCH " + std::to_string(uid) + " (UID BODY.PEEK[HEADER.FIELDS (DATE FROM TO SUBJECT)])";
+    auto raw = requestImap(config, command, 262144);
+    for (const auto& record : parseFetch(raw)) {
+        if (record.uid && record.uid != uid) continue;
+        auto it = record.literals.find("HEADER");
+        if (it != record.literals.end()) return it->second;
+        if (record.hasLiteral) return record.literal;
+    }
+    return "";
+}
+// libcurl's IMAP FETCH accepts only one literal per response, so each part is
+// fetched with its own command on the reused authenticated connection. A short
+// literal can complete before libcurl reads the trailing `UID n)` metadata, so
+// records without a UID are still accepted: the command targets exactly one UID.
+inline std::map<std::string, std::string> fetchPartLiterals(const Config& config, std::uint64_t uid,
+                                                            const std::vector<std::string>& sections, std::size_t maxBytes) {
+    std::map<std::string, std::string> result;
+    for (const auto& section : sections) {
+        auto command = "UID FETCH " + std::to_string(uid) + " (UID BODY.PEEK[" + section + "])";
+        auto raw = requestImap(config, command, maxBytes + 65536);
+        for (const auto& record : parseFetch(raw)) {
+            if (record.uid && record.uid != uid) continue;
+            auto it = record.literals.find(section);
+            if (it != record.literals.end()) { result[section] = it->second; break; }
+        }
+    }
+    return result;
+}
+inline std::string fetchAttachmentPart(const Config& config, std::uint64_t uid, const MimePart& part, std::size_t maxBytes) {
+    auto limit = static_cast<std::uint64_t>(maxBytes);
+    auto command = "UID FETCH " + std::to_string(uid) + " (UID BODY.PEEK[" + part.section + "])";
+    auto raw = requestImap(config, command, maxBytes + 65536);
+    for (const auto& record : parseFetch(raw)) {
+        if (record.uid && record.uid != uid) continue;
+        auto it = record.literals.find(part.section);
+        if (it != record.literals.end()) {
+            if (it->second.size() > limit) throw std::runtime_error("Attachment exceeds max_attachment_mb in config.ini");
+            return it->second;
+        }
+    }
+    throw std::runtime_error("Attachment part was not returned; it may have been removed");
 }
 struct FolderInfo {
     std::string name, attributes;

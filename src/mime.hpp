@@ -188,12 +188,88 @@ inline std::string decodeHeader(const std::string& value) {
     }
     return out + toUtf8(value.substr(end), "utf-8");
 }
+inline std::vector<std::pair<std::string, std::string>> parseParameters(const std::string& value) {
+    std::vector<std::pair<std::string, std::string>> result;
+    auto pos = value.find(';');
+    while (pos != std::string::npos && pos < value.size()) {
+        ++pos;
+        while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t')) ++pos;
+        auto eq = value.find('=', pos);
+        if (eq == std::string::npos) break;
+        auto name = lower(trim(value.substr(pos, eq - pos)));
+        if (name.empty() || name.find_first_of(";\r\n") != std::string::npos) { pos = value.find(';', pos); continue; }
+        pos = eq + 1;
+        while (pos < value.size() && (value[pos] == ' ' || value[pos] == '\t')) ++pos;
+        std::string val;
+        if (pos < value.size() && value[pos] == '"') {
+            ++pos;
+            while (pos < value.size() && value[pos] != '"') {
+                if (value[pos] == '\\' && pos + 1 < value.size()) { val += value[++pos]; ++pos; }
+                else val += value[pos++];
+            }
+            if (pos < value.size()) ++pos;
+            pos = value.find(';', pos);
+        } else {
+            auto next = value.find(';', pos);
+            val = trim(value.substr(pos, next == std::string::npos ? std::string::npos : next - pos));
+            pos = next;
+        }
+        result.emplace_back(std::move(name), std::move(val));
+    }
+    return result;
+}
+inline std::string percentDecode(const std::string& s) {
+    std::string out;
+    for (std::size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '%' && i + 2 < s.size() && hexDigit(s[i + 1]) >= 0 && hexDigit(s[i + 2]) >= 0) {
+            out += static_cast<char>((hexDigit(s[i + 1]) << 4) | hexDigit(s[i + 2]));
+            i += 2;
+        } else out += s[i];
+    }
+    return out;
+}
+inline std::string decodeRfc2231(const std::string& value) {
+    auto first = value.find('\''), second = first == std::string::npos ? std::string::npos : value.find('\'', first + 1);
+    if (second == std::string::npos) return percentDecode(value);
+    auto charset = value.substr(0, first);
+    if (charset.empty()) charset = "utf-8";
+    return toUtf8(percentDecode(value.substr(second + 1)), charset);
+}
 inline std::string mimeParameter(const std::string& value, const std::string& key) {
-    std::regex expression("(?:^|;)\\s*" + key + R"PARAM(\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\s]*)))PARAM", std::regex::icase);
-    std::smatch match;
-    if (!std::regex_search(value, match, expression)) return "";
-    auto result = match[1].matched ? match[1].str() : match[2].str();
-    return std::regex_replace(result, std::regex(R"(\\(.))"), "$1");
+    auto params = parseParameters(value);
+    auto wanted = lower(key);
+    std::map<int, std::pair<std::string, bool>> segments;
+    std::string extended, plain;
+    for (const auto& [name, val] : params) {
+        if (name == wanted) plain = val;
+        else if (name == wanted + "*") extended = val;
+        else if (starts(name, wanted + "*")) {
+            auto rest = name.substr(wanted.size() + 1);
+            bool encoded = !rest.empty() && rest.back() == '*';
+            if (encoded) rest.pop_back();
+            if (rest.empty() || rest.find_first_not_of("0123456789") != std::string::npos) continue;
+            int index = 0;
+            try { index = std::stoi(rest); } catch (...) { continue; }
+            segments[index] = {val, encoded};
+        }
+    }
+    // RFC 2231: extended single value or numbered continuations take precedence over plain fallback.
+    if (!extended.empty()) return decodeRfc2231(extended);
+    if (!segments.empty()) {
+        std::string charset = "utf-8", combined;
+        bool firstSegment = true;
+        for (const auto& [index, item] : segments) {
+            auto v = item.first;
+            if (item.second && firstSegment) {
+                auto q1 = v.find('\''), q2 = q1 == std::string::npos ? std::string::npos : v.find('\'', q1 + 1);
+                if (q2 != std::string::npos) { charset = v.substr(0, q1); v = v.substr(q2 + 1); }
+            }
+            combined += item.second ? percentDecode(v) : v;
+            firstSegment = false;
+        }
+        return toUtf8(combined, charset.empty() ? "utf-8" : charset);
+    }
+    return plain;
 }
 struct InlineImage {
     std::string contentId, location, dataUrl;
@@ -203,6 +279,41 @@ struct MessageBody {
     std::vector<std::string> attachments;
     std::vector<InlineImage> images;
 };
+// One MIME part described by IMAP BODYSTRUCTURE; section is the IMAP part number ("1", "1.2", ...).
+struct MimePart {
+    std::string section, mediaType, charset, encoding, disposition, filename, contentId, location;
+    std::uint64_t size = 0;
+    bool attachment = false, inlineImage = false, bodyText = false;
+};
+inline std::string decodeTransferEncoding(std::string data, const std::string& encoding) {
+    if (encoding == "base64") return decodeBase64(data);
+    if (encoding == "quoted-printable") return decodeQuotedPrintable(data);
+    return data;
+}
+inline bool isInlineImageType(const std::string& media) {
+    static const std::set<std::string> types = {
+        "image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/bmp",
+        "image/avif", "image/x-icon", "image/vnd.microsoft.icon"
+    };
+    return types.count(media) != 0;
+}
+inline void buildMessageBody(const std::vector<MimePart>& parts, const std::map<std::string, std::string>& literals, MessageBody& result) {
+    for (const auto& part : parts) {
+        if (!part.bodyText && !part.inlineImage) continue;
+        auto it = literals.find(part.section);
+        if (it == literals.end()) continue;
+        auto bytes = decodeTransferEncoding(it->second, part.encoding);
+        if (part.inlineImage) {
+            auto media = part.mediaType == "image/jpg" ? std::string("image/jpeg") : part.mediaType;
+            result.images.push_back({part.contentId, part.location, "data:" + media + ";base64," + encodeBase64(bytes)});
+            continue;
+        }
+        auto decoded = toUtf8(bytes, part.charset);
+        auto& target = part.mediaType == "text/html" ? result.html : result.text;
+        if (!target.empty()) target += "\n\n";
+        target += decoded;
+    }
+}
 inline void extractMime(const std::string& raw, MessageBody& result, int depth = 0) {
     if (depth > 20) return;
     auto [head, body] = splitMessage(raw);
