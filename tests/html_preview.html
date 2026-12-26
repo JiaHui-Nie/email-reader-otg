@@ -178,9 +178,11 @@ appFrame.addEventListener('load', async () => {
       '主界面为滚动区域定义透明轨道、圆角内缩滑块与 Firefox 细滚动条降级样式');
     const sideThumb = app.getComputedStyle(app.document.getElementById('sidebar')).getPropertyValue('--sb-thumb').trim();
     const readerThumb = app.getComputedStyle(app.document.getElementById('reader')).getPropertyValue('--sb-thumb').trim();
-    check(sideThumb && readerThumb && sideThumb !== readerThumb
-      && /^rgba\(255,\s*255,\s*255,/.test(sideThumb) && /^rgba\(36,\s*50,\s*71,/.test(readerThumb),
-      '深色侧栏使用浅色半透明滑块，浅色列表/正文区域使用深色半透明滑块');
+    const thumbTheme = app.document.documentElement.dataset.theme;
+    check(sideThumb && readerThumb && /^rgba\(36,\s*50,\s*71,/.test(readerThumb)
+      && (thumbTheme === 'dark' ? /^rgba\(255,\s*255,\s*255,/.test(sideThumb) : sideThumb === readerThumb),
+      '浅色主题侧栏与列表/正文统一使用深色半透明滑块，深色主题侧栏改用浅色滑块 * '
+      + JSON.stringify({theme: thumbTheme, side: sideThumb, reader: readerThumb}));
     const htmlScrollbarStyle = htmlFrame.contentDocument.getElementById('mail-scrollbar-style');
     check(htmlScrollbarStyle
       && htmlScrollbarStyle.textContent.includes('::-webkit-scrollbar-track{background:transparent !important')
@@ -524,6 +526,73 @@ appFrame.addEventListener('load', async () => {
       text: Array.from({ length: 240 }, (_, i) => '长邮件正文第 ' + (i + 1) + ' 行，用来验证详情区域独立滚动。').join('\n'),
       html: '', images: [], attachments: []});
     const layoutDoc = app.document;
+    // 暗色模式：默认跟随系统，设置下拉与侧栏快捷按钮都可三态切换并保存，配色/控件/弹窗/菜单同步变化
+    const rootEl = layoutDoc.documentElement;
+    const themeToggle = layoutDoc.getElementById('themeToggle');
+    const systemDark = app.matchMedia('(prefers-color-scheme: dark)').matches;
+    check(rootEl.dataset.theme === (systemDark ? 'dark' : 'light') && cfg('cfgTheme').value === 'auto'
+      && Array.from(cfg('cfgTheme').options).map(o => o.value).join(',') === 'auto,light,dark'
+      && cfg('cfgTheme').options[0].textContent === app.t('themeAuto')
+      && themeToggle && themeToggle.textContent === app.t('themeAuto')
+      && themeToggle.title === app.t('theme') + ' · ' + app.t('themeAuto'),
+      '默认主题跟随系统，设置与侧栏快捷按钮显示跟随系统且提供三种选项');
+    cfg('cfgTheme').value = 'dark';
+    cfg('cfgTheme').dispatchEvent(new app.Event('change', {bubbles: true}));
+    check(rootEl.dataset.theme === 'dark' && app.localStorage.getItem('email-reader-theme') === 'dark'
+      && themeToggle.textContent === app.t('themeDark') && themeToggle.title === app.t('theme') + ' · ' + app.t('themeDark'),
+      '在设置中选择深色立即生效并保存到当前浏览器，同时同步侧栏快捷按钮');
+    check(app.getComputedStyle(rootEl).backgroundColor === 'rgb(15, 22, 33)'
+      && app.getComputedStyle(rootEl).colorScheme === 'dark'
+      && app.getComputedStyle(layoutDoc.querySelector('main')).backgroundColor === 'rgb(24, 33, 46)'
+      && app.getComputedStyle(layoutDoc.getElementById('sidebar')).backgroundColor === 'rgb(18, 28, 43)'
+      && /^rgba\(255,\s*255,\s*255,/.test(app.getComputedStyle(layoutDoc.getElementById('sidebar')).getPropertyValue('--sb-thumb').trim())
+      && app.getComputedStyle(layoutDoc.getElementById('reader')).color === 'rgb(219, 228, 240)'
+      && app.getComputedStyle(cfg('cfgTheme')).backgroundColor === 'rgb(19, 28, 40)'
+      && app.getComputedStyle(cfg('cfgTheme')).colorScheme === 'dark'
+      && app.getComputedStyle(cfg('notice')).backgroundColor === 'rgb(51, 42, 23)',
+      '深色模式切换页面、主面板、侧栏、正文文字、输入框与提示条配色，并同步原生控件 color-scheme * '
+      + JSON.stringify({html: app.getComputedStyle(rootEl).backgroundColor, scheme: app.getComputedStyle(rootEl).colorScheme,
+        main: app.getComputedStyle(layoutDoc.querySelector('main')).backgroundColor,
+        side: app.getComputedStyle(layoutDoc.getElementById('sidebar')).backgroundColor,
+        input: app.getComputedStyle(cfg('cfgTheme')).backgroundColor}));
+    check(app.getComputedStyle(layoutDoc.querySelector('#settingsModal .modal')).backgroundColor === 'rgb(24, 33, 46)'
+      && app.getComputedStyle(layoutDoc.querySelector('.login-gate')).backgroundColor === 'rgb(15, 22, 33)'
+      && app.getComputedStyle(layoutDoc.querySelector('.login-card')).backgroundColor === 'rgb(24, 33, 46)'
+      && app.getComputedStyle(layoutDoc.getElementById('mailMenu')).backgroundColor === 'rgb(27, 38, 53)'
+      && app.getComputedStyle(layoutDoc.querySelector('#accountBox .account-menu')).backgroundColor === 'rgb(28, 42, 63)'
+      && app.getComputedStyle(cfg('cfgTheme')).color === 'rgb(219, 228, 240)',
+      '深色模式同步设置弹窗、登录页、右键菜单与账户菜单背景，输入框文字保持高对比');
+    themeToggle.click();
+    check(app.localStorage.getItem('email-reader-theme') === 'auto'
+      && rootEl.dataset.theme === (systemDark ? 'dark' : 'light')
+      && cfg('cfgTheme').value === 'auto' && themeToggle.textContent === app.t('themeAuto'),
+      '点击侧栏主题按钮从深色循环回跟随系统并写回设置下拉');
+    themeToggle.click();
+    check(app.localStorage.getItem('email-reader-theme') === 'light' && rootEl.dataset.theme === 'light'
+      && cfg('cfgTheme').value === 'light' && themeToggle.textContent === app.t('themeLight')
+      && app.getComputedStyle(rootEl).backgroundColor === 'rgb(243, 245, 248)'
+      && app.getComputedStyle(layoutDoc.querySelector('main')).backgroundColor === 'rgb(255, 255, 255)'
+      && app.getComputedStyle(rootEl).colorScheme === 'light'
+      && app.getComputedStyle(cfg('cfgTheme')).backgroundColor === 'rgb(255, 255, 255)'
+      && app.getComputedStyle(layoutDoc.getElementById('sidebar')).backgroundColor === 'rgb(255, 255, 255)'
+      && app.getComputedStyle(layoutDoc.getElementById('sidebar')).color === 'rgb(47, 63, 86)'
+      && app.getComputedStyle(cfg('themeToggle')).color === 'rgb(47, 63, 86)'
+      && app.getComputedStyle(layoutDoc.querySelector('#accountBox .account-menu')).backgroundColor === 'rgb(255, 255, 255)'
+      && app.getComputedStyle(layoutDoc.getElementById('sidebar')).getPropertyValue('--sb-thumb').trim()
+        === app.getComputedStyle(layoutDoc.getElementById('reader')).getPropertyValue('--sb-thumb').trim(),
+      '继续点击切换到浅色并恢复浅色配色，浅色侧栏改为白底深字且滚动条滑块、账户菜单与原生控件同步 * '
+      + JSON.stringify({html: app.getComputedStyle(rootEl).backgroundColor,
+        main: app.getComputedStyle(layoutDoc.querySelector('main')).backgroundColor,
+        side: app.getComputedStyle(layoutDoc.getElementById('sidebar')).backgroundColor,
+        sideFg: app.getComputedStyle(layoutDoc.getElementById('sidebar')).color}));
+    themeToggle.click();
+    check(app.localStorage.getItem('email-reader-theme') === 'dark' && rootEl.dataset.theme === 'dark'
+      && cfg('cfgTheme').value === 'dark' && themeToggle.textContent === app.t('themeDark'),
+      '侧栏按钮按 跟随系统→浅色→深色 循环切换');
+    // 恢复正常浅色偏好（若运行环境系统为深色则回到跟随系统），避免影响后续布局断言
+    cfg('cfgTheme').value = 'light';
+    cfg('cfgTheme').dispatchEvent(new app.Event('change', {bubbles: true}));
+    check(rootEl.dataset.theme === 'light', '切回浅色后后续界面保持浅色基准');
     appFrame.hidden = false;
     appFrame.style.display = 'block';
     appFrame.style.width = '1000px';
