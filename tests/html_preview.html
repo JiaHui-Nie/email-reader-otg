@@ -369,6 +369,38 @@ appFrame.addEventListener('load', async () => {
     check(posted.pings > 0 && posted.posted.length === 3 && posted.posted[2].http.allow_remote === 'true'
       && posted.posted[2].http.access_password === undefined && posted.posted[2].accounts.length === 1,
       '重新绑定前通过 /api/ping 确认服务就绪，未填写访问密码时保留原密码不提交空值');
+    // 长邮件不应撑高侧栏或页面：侧栏与窗口等高，列表与详情各自滚动
+    app.showMessage({subject: '长邮件布局测试', from: 'a@example.test', to: 'b@example.test', date: '',
+      text: Array.from({ length: 240 }, (_, i) => '长邮件正文第 ' + (i + 1) + ' 行，用来验证详情区域独立滚动。').join('\n'),
+      html: '', images: [], attachments: []});
+    const layoutDoc = app.document;
+    appFrame.hidden = false;
+    appFrame.style.display = 'block';
+    appFrame.style.width = '1000px';
+    appFrame.style.height = '600px';
+    appFrame.style.border = '0';
+    const viewHeight = app.innerHeight;
+    const sideBox = layoutDoc.getElementById('sidebar').getBoundingClientRect();
+    const listEl = layoutDoc.getElementById('list');
+    const readerEl = layoutDoc.getElementById('reader');
+    check(Math.abs(sideBox.height - viewHeight) <= 1 && sideBox.top === 0,
+      '左侧导航栏与窗口等高，不随长邮件内容变长');
+    check(layoutDoc.documentElement.scrollHeight <= viewHeight + 1,
+      '页面整体不出现外层滚动条');
+    check(app.getComputedStyle(listEl).overflowY === 'auto' && listEl.clientHeight > 0
+      && listEl.getBoundingClientRect().bottom <= viewHeight,
+      '邮件列表区域限制在窗口高度内并独立纵向滚动');
+    check(app.getComputedStyle(readerEl).overflowY === 'auto' && readerEl.scrollHeight > readerEl.clientHeight + 100,
+      '长邮件正文在详情区域内独立纵向滚动');
+    readerEl.scrollTop = 120;
+    check(readerEl.scrollTop > 0 && layoutDoc.getElementById('sidebar').getBoundingClientRect().top === 0
+      && layoutDoc.documentElement.scrollTop === 0,
+      '滚动详情正文时侧栏和页面保持不动');
+    appFrame.hidden = true;
+    appFrame.style.display = '';
+    appFrame.style.width = '';
+    appFrame.style.height = '';
+    appFrame.style.border = '';
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';
