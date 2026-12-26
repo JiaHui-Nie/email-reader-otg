@@ -105,6 +105,12 @@
     .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
     .tools .hint { color: #8996a8; font-size: 12px; }
     .tools .fidelity-badge { background: #e9f6ee; color: #1f7a48; border: 1px solid #b9e2c9; border-radius: 5px; padding: 3px 8px; }
+    .login-gate { position: fixed; inset: 0; z-index: 100; background: #f3f6fa; display: flex; align-items: center; justify-content: center; }
+    .login-gate[hidden] { display: none; }
+    .login-card { width: 320px; background: #fff; border: 1px solid #e2e7ef; border-radius: 10px; padding: 24px; box-shadow: 0 10px 30px rgba(30, 50, 80, .12); display: flex; flex-direction: column; gap: 12px; }
+    .login-card h2 { margin: 0; font-size: 18px; color: #243247; }
+    .login-card input { font: inherit; padding: 8px 10px; border: 1px solid #d5dde8; border-radius: 6px; }
+    .login-error { min-height: 18px; color: #b42318; font-size: 12px; }
     pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
     pre a { color: #1f5da1; }
     iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
@@ -147,6 +153,15 @@
   </style>
 </head>
 <body>
+<div class="login-gate" id="loginGate" hidden>
+  <div class="login-card" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+    <h2 id="loginTitle" data-i18n="loginTitle">需要访问密码</h2>
+    <p class="modal-note" data-i18n="loginHint">已开启外部访问，请输入 config.ini 中 http.access_password 设置的访问密码。</p>
+    <input id="loginPassword" type="password" autocomplete="current-password" data-i18n-placeholder="loginPassword" placeholder="访问密码">
+    <div class="login-error" id="loginError" role="alert"></div>
+    <button class="btn-primary" id="loginSubmit" type="button" data-i18n="loginButton">进入</button>
+  </div>
+</div>
 <div class="app">
   <nav class="sidebar" id="sidebar" aria-label="侧栏导航">
     <div class="account" id="accountBox"></div>
@@ -201,6 +216,7 @@ let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfolders
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
 let sessionRemoteImages = false;
+let needsLogin = false, appStarted = false;
 
 /* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
 const LANG_KEY = 'email-reader-lang';
@@ -285,9 +301,34 @@ function node(tag, className, text) {
 function notice(message) { $('notice').textContent = message; $('notice').hidden = !message; }
 async function api(path, options) {
   const response = await fetch(path, {cache: 'no-store', ...options});
-  const data = await response.json();
+  const data = await response.json().catch(() => ({}));
+  if (response.status === 401 && path !== '/api/login' && path !== '/api/session') showLogin();
   if (!response.ok) throw new Error(data.error || `HTTP ${response.status}`);
   return data;
+}
+function showLogin(message) {
+  needsLogin = true;
+  $('loginGate').hidden = false;
+  $('loginError').textContent = message || '';
+  $('loginPassword').value = '';
+  $('loginPassword').focus();
+}
+async function submitLogin() {
+  const password = $('loginPassword').value;
+  if (!password) return;
+  $('loginSubmit').disabled = true;
+  try {
+    const response = await fetch('/api/login', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({password})});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showLogin(data.error === 'Too many attempts' ? t('loginLocked') : t('loginInvalid'));
+      return;
+    }
+    needsLogin = false;
+    $('loginGate').hidden = true;
+    await startApp();
+  } catch (error) { showLogin(error.message); }
+  finally { $('loginSubmit').disabled = false; }
 }
 
 /* 侧栏图标与结构 */
@@ -640,7 +681,7 @@ function listKey() {
   return (acc ? acc.section : '') + '|' + activeFolder + '|' + searchQuery;
 }
 async function poll() {
-  if (polling) return;
+  if (polling || needsLogin) return;
   polling = true;
   const key = listKey();
   try {
@@ -1204,8 +1245,9 @@ $('searchInput').addEventListener('input', () => {
 });
 $('searchClear').addEventListener('click', () => { clearSearch(); $('searchInput').focus(); });
 
-buildSidebar();
-(async () => {
+async function startApp() {
+  if (appStarted) return;
+  appStarted = true;
   await poll();
   const acc = activeAccount();
   if (acc && acc.mailbox && acc.mailbox !== activeFolder) {
@@ -1214,9 +1256,19 @@ buildSidebar();
     await poll();
   }
   await loadFolders();
-})();
-setInterval(poll, 2000);
+}
+$('loginSubmit').addEventListener('click', submitLogin);
+$('loginPassword').addEventListener('keydown', event => { if (event.key === 'Enter') submitLogin(); });
+buildSidebar();
 loadI18n().then(rerenderUI);
+(async () => {
+  try {
+    const session = await api('/api/session');
+    if (session.auth_required && !session.authenticated) { showLogin(); return; }
+  } catch (_) {}
+  await startApp();
+})();
+setInterval(() => { if (!needsLogin) poll(); }, 2000);
 </script>
 </body>
 </html>
