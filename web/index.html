@@ -124,7 +124,25 @@
     .mail-menu button { display: block; width: 100%; text-align: left; padding: 7px 10px; border: 0; border-radius: 5px; background: transparent; color: #243247; font-size: 13px; white-space: nowrap; cursor: pointer; }
     .mail-menu button:hover, .mail-menu button:focus-visible { background: #eef4fb; outline: none; }
     [hidden] { display: none !important; }
-    @media(max-width: 800px) { main { grid-template-columns: 1fr; grid-template-rows: minmax(0,34vh) minmax(0,1fr); margin: 14px 10px; } aside { border-right: 0; border-bottom: 1px solid #e0e6ee; } #reader { padding: 22px 18px; } #notice { margin: 12px 10px 0; } }
+    .mobile-bar, .nav-backdrop { display: none; }
+    @media(max-width: 800px) {
+      .sidebar, .sidebar.collapsed { position: fixed; top: 0; left: 0; bottom: 0; z-index: 30; width: 236px; flex-basis: 236px; height: 100vh; transform: translateX(-100%); transition: transform .18s ease; box-shadow: 8px 0 26px rgba(16, 28, 45, .24); }
+      .app.nav-open .sidebar { transform: translateX(0); }
+      .app.nav-open .nav-backdrop { display: block; position: fixed; inset: 0; z-index: 25; background: rgba(16, 28, 45, .45); }
+      #toggle { display: none !important; }
+      .mobile-bar { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; padding: 10px 10px 0; }
+      .mobile-bar button { display: inline-flex; align-items: center; gap: 6px; border: 1px solid #dfe6ef; background: #f3f6fa; color: #436284; border-radius: 7px; padding: 7px 10px; font-size: 13px; }
+      .mobile-bar button:hover { background: #eaf1fa; }
+      .mobile-bar button svg { width: 16px; height: 16px; flex-basis: 16px; }
+      .app.mobile-reading #mobileFolders, .app:not(.mobile-reading) #mobileBack { display: none; }
+      main { grid-template-columns: 1fr; grid-template-rows: minmax(0, 1fr); margin: 10px 10px 12px; }
+      aside, #reader { grid-area: 1 / 1; }
+      aside { border-right: 0; }
+      .app:not(.mobile-reading) #reader { display: none; }
+      .app.mobile-reading aside { display: none; }
+      #reader { padding: 18px 16px; }
+      #notice { margin: 12px 10px 0; }
+    }
 
     /* 设置弹窗 */
     .modal-backdrop { position: fixed; inset: 0; background: rgba(16, 28, 45, .48); display: flex; align-items: center; justify-content: center; z-index: 20; padding: 20px; }
@@ -170,13 +188,18 @@
   </div>
 </div>
 <div class="mail-menu" id="mailMenu" role="menu" hidden><button id="mailDownload" type="button" role="menuitem"></button></div>
-<div class="app">
+<div class="app" id="app">
+  <div class="nav-backdrop" id="navBackdrop" aria-hidden="true"></div>
   <nav class="sidebar" id="sidebar" aria-label="侧栏导航">
     <div class="account" id="accountBox"></div>
     <div class="folders" id="folders"></div>
     <div class="sidebar-bottom" id="sidebarBottom"></div>
   </nav>
   <div class="workspace">
+    <div class="mobile-bar" id="mobileBar">
+      <button id="mobileFolders" type="button" aria-controls="sidebar" aria-expanded="false" title="文件夹" data-i18n-title="folders"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16"/></svg><span data-i18n="folders">文件夹</span></button>
+      <button id="mobileBack" type="button" title="返回列表" data-i18n-title="backToList"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 5-7 7 7 7M5 12h14"/></svg><span data-i18n="backToList">返回列表</span></button>
+    </div>
     <div id="notice" role="status" hidden></div>
     <main>
       <aside>
@@ -572,6 +595,7 @@ function renderAccountBox() {
       activeSection = acc.section;
       selected = '';
       closeAccountMenu();
+      closeMobileNav();
       renderAccountBox();
       activeFolder = acc.mailbox || 'INBOX';
       updateListTitle(true);
@@ -604,6 +628,9 @@ function updateAccount() {
   renderAccountBox();
 }
 let collapsed = false;
+let listScrollTop = 0;
+const narrowScreen = window.matchMedia ? window.matchMedia('(max-width: 800px)') : null;
+function isNarrowScreen() { return narrowScreen ? narrowScreen.matches : window.innerWidth <= 800; }
 /* IMAP 文件夹名使用 modified UTF-7，仅解码用于显示；请求与配置仍使用服务器原始名称 */
 function decodeImapUtf7(value) {
   if (!value || value.indexOf('&') < 0) return value;
@@ -769,6 +796,7 @@ function buildSidebar() {
   renderRefresh();
 }
 function chooseFolder(row, label) {
+  closeMobileNav();
   activeFolder = row.dataset.folder || label;
   selected = '';
   document.querySelectorAll('.folders .nav-row').forEach(el => el.classList.toggle('active', el === row));
@@ -811,6 +839,33 @@ function syncSidebarState() {
   const toggle = $('toggle');
   toggle.innerHTML = '<span class="nav-icon">' + (collapsed ? icon.expand : icon.collapse) + '</span><span class="label">' + (collapsed ? t('expand') : t('collapse')) + '</span>';
   toggle.title = collapsed ? t('expandSidebar') : t('collapseSidebar');
+}
+function closeMobileNav() {
+  const app = document.getElementById('app');
+  if (!app.classList.contains('nav-open')) return;
+  app.classList.remove('nav-open');
+  $('mobileFolders').setAttribute('aria-expanded', 'false');
+}
+function toggleMobileNav() {
+  const app = document.getElementById('app');
+  if (app.classList.contains('nav-open')) { closeMobileNav(); return; }
+  if (collapsed) {
+    collapsed = false;
+    $('sidebar').classList.remove('collapsed');
+    syncSidebarState();
+  }
+  app.classList.add('nav-open');
+  $('mobileFolders').setAttribute('aria-expanded', 'true');
+}
+function backToList() {
+  const app = document.getElementById('app');
+  if (!app.classList.contains('mobile-reading')) return;
+  app.classList.remove('mobile-reading');
+  closeMobileNav();
+  closeMailMenu();
+  const restore = () => { $('list').scrollTop = listScrollTop; };
+  restore();
+  requestAnimationFrame(restore);
 }
 
 /* 设置界面：从 /api/settings 回填，保存后写入 config.ini 并热更新 */
@@ -868,6 +923,7 @@ function renderHttpSettings() {
   $('cfgAccessPassword').placeholder = settingsHttp.access_password_set ? t('passwordPlaceholder') : t('accessPasswordPlaceholder');
 }
 async function openSettings() {
+  closeMobileNav();
   $('settingsModal').hidden = false;
   showSettingsError('');
   const version = ++settingsLoadVersion;
@@ -1736,10 +1792,14 @@ function openMailMenu(event, message, button) {
   menu.style.visibility = '';
 }
 async function openMail(uid) {
+  const app = document.getElementById('app');
+  if (!isNarrowScreen() || !app.classList.contains('mobile-reading')) listScrollTop = $('list').scrollTop;
   selected = uid;
   const version = ++selectionVersion;
   lastMessage = null;
   readerUid = '';
+  app.classList.add('mobile-reading');
+  closeMobileNav();
   const acc = activeAccount();
   readerSection = acc && acc.section ? acc.section : '';
   readerMailbox = activeFolder || '';
@@ -1794,9 +1854,9 @@ document.addEventListener('click', event => {
 });
 document.addEventListener('contextmenu', event => { if (!event.defaultPrevented) closeMailMenu(); });
 document.addEventListener('scroll', closeMailMenu, true);
-window.addEventListener('resize', closeMailMenu);
+window.addEventListener('resize', () => { closeMailMenu(); if (!isNarrowScreen()) closeMobileNav(); });
 document.addEventListener('keydown', event => {
-  if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); closeMailMenu(); }
+  if (event.key === 'Escape') { closeSettings(); closeAccountMenu(); closeMailMenu(); closeMobileNav(); }
   const shortcut = (event.ctrlKey || event.metaKey) && !event.shiftKey && !event.altKey;
   if (shortcut && event.key.toLowerCase() === 'f' && lastMessage && $('settingsModal').hidden) {
     const input = document.querySelector('#reader .tools input[type="search"]');
@@ -1818,6 +1878,9 @@ $('searchInput').addEventListener('input', () => {
   }, 350);
 });
 $('searchClear').addEventListener('click', () => { clearSearch(); $('searchInput').focus(); });
+$('mobileFolders').addEventListener('click', toggleMobileNav);
+$('mobileBack').addEventListener('click', backToList);
+$('navBackdrop').addEventListener('click', closeMobileNav);
 
 async function startApp() {
   if (appStarted) return;
