@@ -344,6 +344,24 @@ def run(executable):
                 assert status == 200 and message['subject'] == '旧编码邮件' and '这是 GBK 正文。' in message['text'], message
                 print('PASS: automatic refresh and GB2312/GBK decoding')
 
+                malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
+                             b'Subject: malformed UTF-8 body\r\n'
+                             b'Content-Type: text/plain; charset=utf-8\r\n'
+                             b'Content-Transfer-Encoding: base64\r\n\r\n')
+                malformed += base64.b64encode('你好，UTF-8 正文。'.encode('utf-8') + b'\xff' + '后半段中文仍应正常。'.encode('utf-8')) + b'\r\n'
+                with state.lock:
+                    state.messages[405] = malformed
+                try:
+                    status, message = request(http_port, '/api/message/405')
+                    assert status == 200, message
+                    assert '你好，UTF-8 正文。' in message['text'] and '后半段中文仍应正常。' in message['text'], message
+                    assert '\ufffd' in message['text'], message
+                finally:
+                    with state.lock:
+                        del state.messages[405]
+                until(lambda: request(http_port)[1]['total'] == 2, 'malformed UTF-8 fixture removed')
+                print('PASS: invalid UTF-8 byte does not garble the rest of a UTF-8 message')
+
                 with state.lock:
                     state.fetch_chunk_size = 97
                 try:
