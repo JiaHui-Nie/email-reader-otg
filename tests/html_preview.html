@@ -129,6 +129,59 @@ appFrame.addEventListener('load', async () => {
     check(plainLink && plainLink.getAttribute('href') === 'https://example.test/guide'
       && plainLink.getAttribute('target') === '_blank' && plainLink.getAttribute('rel') === 'noopener noreferrer',
       '纯文本正文中的网址自动转成安全链接');
+    const fidelitySource = `<!doctype html><html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><head>
+      <link rel="stylesheet" href="https://cdn.invalid/theme.css" media="screen">
+      <link rel="preload" href="https://cdn.invalid/preload.css">
+      <link rel="stylesheet" href="/forbidden/local.css">
+      <style>@import url("https://cdn.invalid/import.css") screen;
+        @font-face { font-family: "Mail Sans"; src: local("Arial"), url(https://fonts.invalid/mail.woff2) format("woff2"); font-weight: 400; font-display: swap; }
+        body { font-family: "Mail Sans", sans-serif; color: #223344; }
+        .bg { background-image: url(https://tracking.invalid/bg.png); }
+      </style>
+      <!--[if gte mso 9]><xml><o:OfficeDocumentSettings><o:AllowPNG/></o:OfficeDocumentSettings></xml><![endif]-->
+      <!--[if !mso]><!--><p id="fallback">非 Outlook 分支</p><!--<![endif]-->
+      </head><body>
+      <!--[if gte mso 9]><v:rect style="width:600px;height:80px" fillcolor="#ffcc00" strokecolor="none"><v:fill src="https://tracking.invalid/vml.png" type="frame"/><v:textbox><div>Outlook 按钮</div></v:textbox></v:rect><![endif]-->
+      <svg viewBox="0 0 24 24" width="24" height="24" class="icon" onload="parent.mailScriptExecuted=true"><\x73cript>parent.mailScriptExecuted=true</\x73cript><path d="M2 2h20v20H2z" fill="#336699" onclick="parent.mailScriptExecuted=true"/><foreignObject><iframe src="https://evil.invalid"></iframe></foreignObject><image href="https://tracking.invalid/svg.png" width="4" height="4"/><use href="#shape"/><use href="https://evil.invalid/use.svg#x"/><linearGradient id="g"><stop offset="0" stop-color="#fff"/></linearGradient></svg>
+      </body></html>`;
+    const fidelity = app.safeHtmlDetailed(fidelitySource, [], false, true);
+    const fdoc = document.createElement('template'); fdoc.innerHTML = fidelity.html;
+    const fidelityLinks = Array.from(fdoc.content.querySelectorAll('link'));
+    check(fidelityLinks.some(l => l.getAttribute('rel') === 'stylesheet' && l.getAttribute('href') === 'https://cdn.invalid/theme.css' && l.getAttribute('media') === 'screen'),
+      '高保真保留外链样式表 link 及其 media');
+    check(fidelityLinks.some(l => l.getAttribute('href') === 'https://cdn.invalid/import.css'), '高保真把 @import 外链样式转成外链样式表');
+    check(!fidelityLinks.some(l => /preload|forbidden/.test(l.getAttribute('href') || '')),
+      '非样式表 link 与本地相对样式表在高保真模式下仍被移除');
+    const fidelityCss = Array.from(fdoc.content.querySelectorAll('style')).map(s => s.textContent).join('\n');
+    check(fidelityCss.includes('@font-face') && fidelityCss.includes('https://fonts.invalid/mail.woff2') && fidelityCss.includes('font-weight:400'),
+      '高保真保留 @font-face、外链网络字体与其他字体描述符');
+    check(!/tracking\.invalid|forbidden/.test(fidelityCss), '高保真下普通规则中的外链背景图仍受外链图片开关限制');
+    const fidelitySvg = fdoc.content.querySelector('svg');
+    check(fidelitySvg && fidelitySvg.getAttribute('viewBox') === '0 0 24 24' && fidelitySvg.getAttribute('class') === 'icon'
+      && !fidelitySvg.hasAttribute('onload') && fidelitySvg.getAttribute('width') === '24', '高保真保留 SVG 根元素与静态属性，移除事件属性');
+    check(fidelitySvg.querySelector('path') && fidelitySvg.querySelector('path').getAttribute('fill') === '#336699'
+      && !fidelitySvg.querySelector('path').hasAttribute('onclick') && fidelitySvg.querySelector('linearGradient stop'), '高保真保留 SVG 图形与渐变，移除事件属性');
+    check(!fidelitySvg.querySelector('script,foreignObject,iframe') && !Array.from(fidelitySvg.querySelectorAll('*')).some(el => el.hasAttribute('onclick') || Array.from(el.attributes).some(a => /^on/i.test(a.name))),
+      'SVG 内的脚本、foreignObject 与事件属性仍被移除');
+    const svgUses = Array.from(fidelitySvg.querySelectorAll('use')).filter(u => u.hasAttribute('href')).map(u => u.getAttribute('href'));
+    check(!fidelitySvg.querySelector('image').hasAttribute('href') && svgUses.length === 1 && svgUses[0] === '#shape',
+      'SVG 外链图片与外部 use 引用被移除，仅保留本地引用');
+    check(/<!--\[if gte mso 9\]>/.test(fidelity.html) && /<!--\[if !mso\]><!-->/.test(fidelity.html) && /<!--<!\[endif\]-->/.test(fidelity.html),
+      '高保真保留 Outlook 条件注释，隐藏分支与降级分支互不干扰');
+    const fidelityComments = document.createElement('template'); fidelityComments.innerHTML = fidelity.html;
+    check(fidelityComments.content.querySelector('#fallback') && !fidelityComments.content.querySelector('xml, v\\:rect'),
+      'Outlook 专属分支在普通浏览器中保持隐藏');
+    const vml = app.safeHtmlDetailed('<div xmlns:v="urn:schemas-microsoft-com:vml"><v:rect style="width:20px;height:10px" fillcolor="#ffcc00" onmouseover="alert(1)"><v:fill src="https://tracking.invalid/vml.png" type="frame"/><v:textbox><span>按钮</span></v:textbox></v:rect></div>', [], false, true);
+    check(!/onmouseover/.test(vml.html) && vml.html.includes('fillcolor="#ffcc00"') && vml.html.includes('type="frame"')
+      && !vml.html.includes('tracking.invalid/vml.png') && vml.html.includes('按钮'), '高保真保留 VML 结构与安全属性，移除事件与外链图片地址');
+    check(fidelity.blocked === 2 && !fidelity.html.includes('tracking.invalid/bg.png') && !fidelity.html.includes('tracking.invalid/svg.png'),
+      '高保真模式未放行被拦截的外链图片地址（仅保留条件注释内的原始标记文本）');
+    check(fidelity.html.includes("style-src 'unsafe-inline' http: https:") && fidelity.html.includes('font-src http: https:')
+      && fidelity.html.includes('img-src data:;'), '高保真放宽外链样式与字体策略，同时保持 img-src 默认收紧');
+    const fidelityAllowed = app.safeHtmlDetailed('<img src="https://tracking.invalid/a.png" alt="外链">', [], true, true);
+    check(fidelityAllowed.html.includes('img-src data: http: https:'), '高保真模式仍可按配置放开外链图片');
+    check(!app.safeHtml(fidelitySource).includes('cdn.invalid') && !app.safeHtml(fidelitySource).includes('<svg'),
+      '默认模式继续保持外链样式、字体、SVG 与条件注释全部清理');
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';

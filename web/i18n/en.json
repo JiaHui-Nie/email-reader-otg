@@ -108,5 +108,9 @@
   "findPrev": "Previous",
   "findNext": "Next",
   "findCount": "{index} / {total}",
-  "findNoMatch": "No matches"
+  "findNoMatch": "No matches",
+  "highFidelity": "HTML high-fidelity mode",
+  "highFidelityNo": "No (default, sanitized rendering)",
+  "highFidelityYes": "Yes (external CSS/fonts, SVG, VML)",
+  "highFidelityBadge": "High-fidelity mode"
 }
