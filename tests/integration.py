@@ -996,6 +996,75 @@ def run(executable):
                 stop(process)
         print('PASS: idle = true falls back to request-driven refresh when IDLE is not advertised')
 
+        # Optional remote access: allow_remote requires access_password and gates the API behind a session.
+        write_config(config, imap.server_address[1], http_port)
+        base_text = config.read_text(encoding='utf-8-sig')
+        remote_missing = temp / 'remote_missing.ini'
+        remote_missing.write_text(base_text.replace('[http]', '[http]\nallow_remote = true'), encoding='utf-8-sig')
+        fail = subprocess.run([str(executable), '--config', str(remote_missing), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)
+        assert fail.returncode == 1 and b'access_password' in fail.stdout, fail.stdout
+        print('PASS: allow_remote = true without access_password is refused at startup')
+
+        remote_port = unused_port()
+        remote_config = temp / 'remote.ini'
+        write_config(remote_config, imap.server_address[1], remote_port)
+        remote_config.write_text(remote_config.read_text(encoding='utf-8-sig')
+            .replace('open_browser = false', 'open_browser = false\nallow_remote = true\naccess_password = remote-secret\nbind = 127.0.0.1'), encoding='utf-8')
+        remote_origin = 'http://127.0.0.1:%d' % remote_port
+        def remote_request(path, method='GET', body=None, headers=None):
+            req = urllib.request.Request('http://127.0.0.1:%d%s' % (remote_port, path), data=body, method=method, headers=headers or {})
+            try:
+                response = OPENER.open(req, timeout=12)
+                return response.status, response.read(), response.headers
+            except urllib.error.HTTPError as error:
+                return error.code, error.read(), error.headers
+        with log_path.open('wb') as output:
+            process = launch(executable, remote_config, temp, output)
+            try:
+                code, session = request(remote_port, '/api/session')
+                assert code == 200 and session == {'auth_required': True, 'authenticated': False}, session
+                code, page_html = request(remote_port, '/')
+                assert code == 200 and 'loginGate' in page_html and 'remote-secret' not in page_html
+                assert request(remote_port, '/api/messages')[0] == 401
+                assert request(remote_port, '/api/attachment/101/2')[0] == 401
+                assert request(remote_port, '/api/refresh', 'POST')[0] == 401
+                assert request(remote_port, '/api/i18n/zh-CN')[0] == 200
+                login_json = json.dumps({'password': 'remote-secret'}).encode()
+                code, body, headers = remote_request('/api/login', 'POST', json.dumps({'password': 'wrong'}).encode(), {'Content-Type': 'application/json', 'Origin': remote_origin})
+                assert code == 401 and 'Set-Cookie' not in headers, (code, body)
+                code, body, headers = remote_request('/api/login', 'POST', login_json, {'Content-Type': 'application/json', 'Origin': 'http://evil.invalid'})
+                assert code == 403, (code, body)
+                code, body, headers = remote_request('/api/login', 'POST', login_json, {'Content-Type': 'application/json', 'Origin': remote_origin})
+                assert code == 200, (code, body)
+                set_cookie = headers.get('Set-Cookie', '')
+                assert set_cookie.startswith('mail_session=') and 'HttpOnly' in set_cookie and 'SameSite=Strict' in set_cookie, set_cookie
+                cookie = set_cookie.split(';', 1)[0]
+                auth = {'Cookie': cookie}
+                until(lambda: request(remote_port, '/api/messages', headers=auth)[1].get('last_success'), 'authenticated refresh')
+                code, session = request(remote_port, '/api/session', headers=auth)
+                assert session == {'auth_required': True, 'authenticated': True}, session
+                code, attachment, _ = remote_request('/api/attachment/101/2', headers=auth)
+                assert code == 200 and attachment == b'not downloaded by the browser', (code, attachment)
+                connection = http.client.HTTPConnection('127.0.0.1', remote_port)
+                connection.request('GET', '/api/messages', headers={'Host': 'evil.invalid', 'Cookie': cookie})
+                assert connection.getresponse().status == 403
+                connection.close()
+                code, _, _ = remote_request('/api/refresh', 'POST', b'', {'Cookie': cookie, 'Origin': 'http://evil.invalid'})
+                assert code == 403
+                code, _, _ = remote_request('/api/refresh', 'POST', b'', {'Cookie': cookie, 'Origin': remote_origin})
+                assert code == 202
+                code, _, _ = remote_request('/api/logout', 'POST', b'', {'Cookie': cookie, 'Origin': remote_origin})
+                assert code == 200
+                assert request(remote_port, '/api/messages', headers=auth)[0] == 401
+                for _ in range(5):
+                    code, _, _ = remote_request('/api/login', 'POST', json.dumps({'password': 'wrong'}).encode(), {'Content-Type': 'application/json', 'Origin': remote_origin})
+                    assert code == 401, code
+                code, _, _ = remote_request('/api/login', 'POST', login_json, {'Content-Type': 'application/json', 'Origin': remote_origin})
+                assert code == 429, code
+            finally:
+                stop(process)
+        print('PASS: remote access requires a password session cookie, rejects bad Host/Origin and throttles repeated failures')
+
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')
         invalid = subprocess.run([str(executable), '--config', str(config), '--no-browser'], cwd=str(temp), capture_output=True, timeout=10)

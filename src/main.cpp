@@ -1,4 +1,5 @@
 #include <cctype>
+#include <random>
 #include <set>
 #include "imap.hpp"
 #include "idle.hpp"
@@ -304,6 +305,75 @@ public:
     }
 };
 
+inline bool constantTimeEquals(const std::string& a, const std::string& b) {
+    unsigned char diff = a.size() == b.size() ? 0 : 1;
+    for (std::size_t i = 0; i < a.size() && i < b.size(); ++i)
+        diff |= static_cast<unsigned char>(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+// Password-protected sessions for optional remote access. Tokens live only in
+// memory so restarting the program signs every browser out again.
+struct SessionStore {
+    enum class Result { Ok, Invalid, Locked };
+    std::mutex mutex;
+    std::vector<std::string> tokens;
+    int failures = 0;
+    std::chrono::steady_clock::time_point lockedUntil{};
+
+    static std::string cookieToken(const httplib::Request& request) {
+        auto header = request.get_header_value("Cookie");
+        std::size_t pos = 0;
+        while (pos < header.size()) {
+            auto end = header.find(';', pos);
+            auto part = trim(header.substr(pos, end == std::string::npos ? std::string::npos : end - pos));
+            if (starts(part, "mail_session=")) return part.substr(13);
+            if (end == std::string::npos) break;
+            pos = end + 1;
+        }
+        return "";
+    }
+    bool authorized(const httplib::Request& request) {
+        auto token = cookieToken(request);
+        if (token.empty()) return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        for (const auto& known : tokens) if (constantTimeEquals(known, token)) return true;
+        return false;
+    }
+    std::string randomToken() const {
+        std::random_device device;
+        static const char* hex = "0123456789abcdef";
+        std::string out;
+        for (int i = 0; i < 32; ++i) {
+            auto value = static_cast<unsigned>(device()) & 0xffu;
+            out += hex[value >> 4];
+            out += hex[value & 15];
+        }
+        return out;
+    }
+    Result login(const std::string& password, const std::string& expected, std::string& token) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto now = std::chrono::steady_clock::now();
+        if (now < lockedUntil) return Result::Locked;
+        if (password.empty() || expected.empty() || !constantTimeEquals(password, expected)) {
+            if (++failures >= 5) { failures = 0; lockedUntil = now + std::chrono::seconds(30); }
+            return Result::Invalid;
+        }
+        failures = 0;
+        token = randomToken();
+        if (tokens.size() >= 16) tokens.erase(tokens.begin());
+        tokens.push_back(token);
+        return Result::Ok;
+    }
+    void logout(const httplib::Request& request) {
+        auto token = cookieToken(request);
+        std::lock_guard<std::mutex> lock(mutex);
+        tokens.erase(std::remove_if(tokens.begin(), tokens.end(), [&](const std::string& known) {
+            return constantTimeEquals(known, token);
+        }), tokens.end());
+    }
+};
+
 int run(const std::vector<fs::path>& arguments) {
     initializeConsole();
     CurlRuntime curl;
@@ -350,25 +420,93 @@ int run(const std::vector<fs::path>& arguments) {
     auto localhost = "localhost" + suffix;
     auto loopback = "127.0.0.1" + suffix;
     auto originSuffix = config.httpPort == 80 ? std::string{} : suffix;
-    server.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
+    SessionStore sessions;
+    auto remoteHostValid = [&](const std::string& host) {
+        // With remote access enabled any LAN address or hostname may be used in
+        // Host, but it must carry the configured port to block DNS rebinding.
+        std::string name = host;
+        if (config.httpPort != 80) {
+            auto expected = ':' + std::to_string(config.httpPort);
+            if (name.size() <= expected.size() || name.compare(name.size() - expected.size(), expected.size(), expected) != 0) return false;
+            name.resize(name.size() - expected.size());
+        }
+        return !name.empty() && name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-:[]") == std::string::npos;
+    };
+    // Returns true when the request was rejected and the response is already filled.
+    auto rejectRequest = [&](const httplib::Request& request, httplib::Response& response) {
         auto host = lower(request.get_header_value("Host"));
-        if (host != localhost && host != loopback && !(config.httpPort == 80 && (host == "localhost" || host == "127.0.0.1"))) {
+        if (config.allowRemote) {
+            if (!remoteHostValid(host)) {
+                respond(response, {{"error", "Invalid Host header"}}, 403);
+                return true;
+            }
+        } else if (host != localhost && host != loopback && !(config.httpPort == 80 && (host == "localhost" || host == "127.0.0.1"))) {
             respond(response, {{"error", "Localhost access only"}}, 403);
-            return httplib::Server::HandlerResponse::Handled;
+            return true;
         }
         if (request.method == "POST") {
-            auto origin = request.get_header_value("Origin");
-            if ((!origin.empty() && origin != "http://localhost" + originSuffix && origin != "http://127.0.0.1" + originSuffix) || request.get_header_value("Sec-Fetch-Site") == "cross-site") {
+            auto origin = lower(request.get_header_value("Origin"));
+            bool sameOrigin = origin.empty()
+                ? request.get_header_value("Sec-Fetch-Site") != "cross-site"
+                : config.allowRemote ? origin == "http://" + host
+                                     : origin == "http://localhost" + originSuffix || origin == "http://127.0.0.1" + originSuffix;
+            if (!sameOrigin || request.get_header_value("Sec-Fetch-Site") == "cross-site") {
                 respond(response, {{"error", "Cross-origin requests are not allowed"}}, 403);
-                return httplib::Server::HandlerResponse::Handled;
+                return true;
             }
         }
-        return httplib::Server::HandlerResponse::Unhandled;
+        // Only static UI assets, translations and the login endpoints are reachable without a session.
+        if (config.allowRemote && starts(request.path, "/api/") && request.path != "/api/login" &&
+            request.path != "/api/session" && !starts(request.path, "/api/i18n/") && !sessions.authorized(request)) {
+            respond(response, {{"error", "Authentication required"}}, 401);
+            return true;
+        }
+        return false;
+    };
+    server.set_pre_routing_handler([&](const httplib::Request& request, httplib::Response& response) {
+        // Rejecting before the body is read leaves unread bytes in the socket on POST
+        // requests, which makes the server reset the connection instead of replying.
+        // POST handlers run the same checks after httplib has drained the request body.
+        if (request.method == "POST") return httplib::Server::HandlerResponse::Unhandled;
+        return rejectRequest(request, response) ? httplib::Server::HandlerResponse::Handled
+                                                : httplib::Server::HandlerResponse::Unhandled;
     });
+    // Wraps a POST handler so host, origin and session checks run after the body is read.
+    auto post = [&](auto handler) {
+        return [&, handler](const httplib::Request& request, httplib::Response& response) {
+            if (rejectRequest(request, response)) return;
+            handler(request, response);
+        };
+    };
     server.Get("/", [&](const httplib::Request&, httplib::Response& response) {
         response.set_content(page, "text/html; charset=utf-8");
     });
     server.Get("/favicon.ico", [](const httplib::Request&, httplib::Response& response) { response.status = 204; });
+    server.Get("/api/session", [&](const httplib::Request& request, httplib::Response& response) {
+        respond(response, {{"auth_required", config.allowRemote}, {"authenticated", !config.allowRemote || sessions.authorized(request)}});
+    });
+    server.Post("/api/login", post([&](const httplib::Request& request, httplib::Response& response) {
+        if (!config.allowRemote) { respond(response, {{"ok", true}}); return; }
+        std::string password;
+        auto body = Json::parse(request.body, nullptr, false);
+        if (body.is_object() && body.contains("password") && body["password"].is_string()) password = body["password"].get<std::string>();
+        std::string token;
+        auto result = sessions.login(password, config.accessPassword, token);
+        if (result == SessionStore::Result::Locked) { respond(response, {{"error", "Too many attempts"}}, 429); return; }
+        if (result != SessionStore::Result::Ok) {
+            log("WARN", "Rejected remote access login attempt");
+            respond(response, {{"error", "Invalid password"}}, 401);
+            return;
+        }
+        log("INFO", "Remote access login succeeded");
+        response.set_header("Set-Cookie", "mail_session=" + token + "; Path=/; HttpOnly; SameSite=Strict");
+        respond(response, {{"ok", true}});
+    }));
+    server.Post("/api/logout", post([&](const httplib::Request& request, httplib::Response& response) {
+        sessions.logout(request);
+        response.set_header("Set-Cookie", "mail_session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+        respond(response, {{"ok", true}});
+    }));
     server.Get("/api/i18n/manifest", [&](const httplib::Request&, httplib::Response& response) { respond(response, i18nManifest); });
     server.Get(R"(/api/i18n/([A-Za-z0-9_-]+))", [&](const httplib::Request& request, httplib::Response& response) {
         auto code = request.matches[1].str();
@@ -422,13 +560,13 @@ int run(const std::vector<fs::path>& arguments) {
             respond(response, {{"error", error}}, 502);
         }
     });
-    server.Post("/api/refresh", [&](const httplib::Request& request, httplib::Response& response) {
+    server.Post("/api/refresh", post([&](const httplib::Request& request, httplib::Response& response) {
         auto section = request.get_param_value("section");
         try {
             if (service.requestRefresh(section, request.get_param_value("mailbox"))) respond(response, {{"ok", true}}, 202);
             else respond(response, {{"error", "Fill in config.ini and restart the application"}}, 503);
         } catch (const std::exception& e) { respond(response, {{"error", e.what()}}, 404); }
-    });
+    }));
     server.set_error_handler([](const httplib::Request&, httplib::Response& response) {
         if (response.body.empty()) respond(response, {{"error", "Request failed or resource not found"}}, response.status);
     });
@@ -439,11 +577,20 @@ int run(const std::vector<fs::path>& arguments) {
         if (!starts(request.path, "/api/messages") && request.path != "/favicon.ico")
             log("HTTP", request.method + ' ' + request.path + " -> " + std::to_string(response.status));
     });
-    if (!server.bind_to_port("127.0.0.1", config.httpPort))
+    auto bindHost = config.allowRemote ? config.bindAddress : std::string("127.0.0.1");
+    if (!server.bind_to_port(bindHost, config.httpPort)) {
+        if (config.allowRemote)
+            throw std::runtime_error("Cannot listen on " + bindHost + ':' + std::to_string(config.httpPort) + "; the address or port may be in use. Change [http] bind or port in config.ini.");
         throw std::runtime_error("Cannot listen on localhost:" + std::to_string(config.httpPort) + "; the port may be in use. Change [http] port in config.ini.");
+    }
     log("INFO", "Config: " + configPath.u8string());
-    log("INFO", "Server: http://localhost:" + std::to_string(config.httpPort));
-    log("INFO", "Also available at http://127.0.0.1:" + std::to_string(config.httpPort));
+    if (config.allowRemote) {
+        log("INFO", "Server: http://" + bindHost + ':' + std::to_string(config.httpPort) + " (remote access enabled, password required)");
+        log("INFO", "Open http://<this computer's IP>:" + std::to_string(config.httpPort) + " from other devices on the network; traffic is plain HTTP, use only on trusted networks.");
+    } else {
+        log("INFO", "Server: http://localhost:" + std::to_string(config.httpPort));
+        log("INFO", "Also available at http://127.0.0.1:" + std::to_string(config.httpPort));
+    }
     log("INFO", "Configured accounts: " + std::to_string(config.accounts.size()) +
         "; minimum refresh interval: " + (config.accounts.empty() ? "30" : std::to_string(config.accounts.front().refreshSeconds)) +
         " s; press Ctrl+C to stop.");

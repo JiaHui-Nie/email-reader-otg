@@ -105,6 +105,11 @@ inline AppConfig loadConfig(const fs::path& path) {
     app.accessPassword = http.str("access_password", "");
     app.bindAddress = http.str("bind", "0.0.0.0");
     if (app.accessPassword.find_first_of("\r\n") != std::string::npos) throw std::runtime_error("config.ini: invalid http.access_password");
+    if (app.bindAddress.empty() || app.bindAddress.find_first_not_of("0123456789abcdefABCDEF.:") != std::string::npos)
+        throw std::runtime_error("config.ini: http.bind must be an IP address such as 0.0.0.0");
+    // Exposing the mailbox beyond this computer requires an access password.
+    if (app.allowRemote && app.accessPassword.empty())
+        throw std::runtime_error("config.ini: http.allow_remote = true requires http.access_password");
 
     for (const auto& [key, values] : sections) {
         if (key == "http") continue;

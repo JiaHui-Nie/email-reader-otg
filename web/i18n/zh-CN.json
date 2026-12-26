@@ -112,5 +112,11 @@
   "highFidelity": "HTML 高保真模式",
   "highFidelityNo": "否（默认，清理后渲染）",
   "highFidelityYes": "是（外链 CSS / 字体、SVG、VML）",
-  "highFidelityBadge": "高保真模式"
+  "highFidelityBadge": "高保真模式",
+  "loginTitle": "需要访问密码",
+  "loginHint": "已开启外部访问，请输入 config.ini 中 http.access_password 设置的访问密码。",
+  "loginPassword": "访问密码",
+  "loginButton": "进入",
+  "loginInvalid": "密码不正确，请重试",
+  "loginLocked": "尝试次数过多，请稍后再试"
 }

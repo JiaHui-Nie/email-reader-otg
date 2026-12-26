@@ -112,5 +112,11 @@
   "highFidelity": "HTML high-fidelity mode",
   "highFidelityNo": "No (default, sanitized rendering)",
   "highFidelityYes": "Yes (external CSS/fonts, SVG, VML)",
-  "highFidelityBadge": "High-fidelity mode"
+  "highFidelityBadge": "High-fidelity mode",
+  "loginTitle": "Access password required",
+  "loginHint": "Remote access is enabled. Enter the http.access_password value from config.ini.",
+  "loginPassword": "Access password",
+  "loginButton": "Sign in",
+  "loginInvalid": "Wrong password, please try again",
+  "loginLocked": "Too many attempts, please wait and try again"
 }
