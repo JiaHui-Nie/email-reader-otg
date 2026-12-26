@@ -616,6 +616,46 @@ appFrame.addEventListener('load', async () => {
       '返回列表后恢复打开邮件前的滚动位置');
     listEl.style.paddingBottom = '';
     listEl.scrollTop = 0;
+    // 窄屏设置弹窗：全屏单列表单，不超出视口、不横向滚动
+    app.openSettings();
+    check(await waitFor(() => !modal.hidden && layoutDoc.querySelector('.tabs .tab')
+      && app.getComputedStyle(modal).display === 'flex'), '窄屏下可打开设置弹窗');
+    const modalCard = modal.querySelector('.modal');
+    const modalBox = modalCard.getBoundingClientRect();
+    const modalBody = modalCard.querySelector('.modal-body');
+    const timeFormatRect = cfg('cfgTimeFormat').getBoundingClientRect();
+    const saveRect = cfg('settingsSave').getBoundingClientRect();
+    const cancelRect = cfg('settingsCancel').getBoundingClientRect();
+    check(modalBox.left >= -0.5 && modalBox.top >= -0.5
+      && modalBox.right <= app.innerWidth + 0.5 && modalBox.bottom <= app.innerHeight + 0.5
+      && Math.abs(modalBox.width - app.innerWidth) <= 1 && Math.abs(modalBox.height - app.innerHeight) <= 1,
+      '窄屏设置弹窗全屏显示且不超出视口 * ' + JSON.stringify({left: modalBox.left, top: modalBox.top,
+        right: modalBox.right, bottom: modalBox.bottom, vw: app.innerWidth, vh: app.innerHeight}));
+    check(modal.scrollWidth <= modal.clientWidth + 1 && modalBody.scrollWidth <= modalBody.clientWidth + 1,
+      '窄屏设置弹窗与表单区域无横向滚动 * ' + modal.scrollWidth + '/' + modal.clientWidth
+      + ' ' + modalBody.scrollWidth + '/' + modalBody.clientWidth);
+    const narrowGrid = app.getComputedStyle(modalCard.querySelector('.form-grid'));
+    check(narrowGrid.gridTemplateColumns.trim().split(/\s+/).length === 1
+      && timeFormatRect.width >= modalBody.clientWidth - 33
+      && timeFormatRect.right <= modalBody.getBoundingClientRect().right - 15
+      && app.getComputedStyle(cfg('cfgTimeFormat')).fontSize === '16px',
+      '窄屏设置表单改为单列、输入框占满整行并使用 16px 字号 * ' + JSON.stringify({cols: narrowGrid.gridTemplateColumns,
+        inputWidth: timeFormatRect.width, bodyWidth: modalBody.clientWidth,
+        fontSize: app.getComputedStyle(cfg('cfgTimeFormat')).fontSize}));
+    check(saveRect.right <= app.innerWidth - 15 && saveRect.bottom <= app.innerHeight
+      && cancelRect.right <= saveRect.left + 0.5 && Math.abs(saveRect.width - cancelRect.width) <= 1,
+      '窄屏设置底栏按钮在视口内等宽铺开 * ' + JSON.stringify({save: saveRect, cancel: cancelRect}));
+    layoutDoc.querySelector('#accountTabs .tab-add').click();
+    const newRow = layoutDoc.getElementById('newAccountRow');
+    check(!newRow.hidden && newRow.scrollWidth <= newRow.clientWidth + 1
+      && newRow.getBoundingClientRect().right <= modalBody.getBoundingClientRect().right - 15
+      && layoutDoc.getElementById('newSectionName').getBoundingClientRect().width >= 100
+      && app.getComputedStyle(layoutDoc.getElementById('newSectionName')).fontSize === '16px',
+      '窄屏新建账户行自动换行且不溢出弹窗');
+    layoutDoc.getElementById('newAccountCancel').click();
+    check(newRow.hidden, '取消新建账户后隐藏新建行');
+    cfg('settingsCancel').click();
+    check(await waitFor(() => modal.hidden), '关闭窄屏设置弹窗');
     appFrame.style.width = '1000px';
     appFrame.style.height = '600px';
     check(await waitFor(() => app.innerWidth === 1000
@@ -624,6 +664,15 @@ appFrame.addEventListener('load', async () => {
       && Math.abs(sidebar.getBoundingClientRect().width - 236) <= 1
       && sidebar.getBoundingClientRect().left === 0),
       '恢复桌面宽度后侧栏与双栏布局保持原样，移动操作栏隐藏');
+    app.openSettings();
+    check(await waitFor(() => !modal.hidden && layoutDoc.querySelector('.tabs .tab')), '恢复桌面宽度后可打开设置弹窗');
+    const deskModal = modal.querySelector('.modal');
+    check(Math.abs(deskModal.getBoundingClientRect().width - 800) <= 1
+      && app.getComputedStyle(deskModal.querySelector('.form-grid')).gridTemplateColumns.trim().split(/\s+/).length === 2
+      && app.getComputedStyle(cfg('cfgTimeFormat')).fontSize !== '16px',
+      '桌面宽度下设置弹窗保持 800px 双列表单与原有字号');
+    cfg('settingsCancel').click();
+    check(await waitFor(() => modal.hidden), '关闭桌面设置弹窗');
     sidebar.style.transition = '';
     appFrame.hidden = true;
     appFrame.style.display = '';
