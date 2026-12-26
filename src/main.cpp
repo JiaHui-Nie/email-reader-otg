@@ -235,6 +235,8 @@ public:
         item["text"] = body.text;
         item["html"] = body.html;
         item["attachments"] = body.attachments;
+        item["load_remote_images"] = scoped.loadRemoteImages;
+        item["high_fidelity"] = scoped.highFidelity;
         item["images"] = Json::array();
         for (const auto& image : body.images)
             item["images"].push_back({{"content_id", image.contentId}, {"location", image.location}, {"data_url", image.dataUrl}});

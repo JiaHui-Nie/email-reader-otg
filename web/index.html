@@ -102,6 +102,7 @@
     .tools { margin: 20px 0; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
+    .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
     .tools .hint { color: #8996a8; font-size: 12px; }
     pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
     pre a { color: #1f5da1; }
@@ -196,6 +197,7 @@ let selected = '', selectionVersion = 0, listSignature = '', polling = false, st
 let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
+let sessionRemoteImages = false;
 
 /* 多语言：从 web/i18n 加载语言包，自动识别浏览器语言，设置中可覆盖并保存在当前浏览器 */
 const LANG_KEY = 'email-reader-lang';
@@ -653,12 +655,13 @@ function linkHref(value) {
   } catch (_) {}
   return '';
 }
-function safeHtml(html, images = []) {
+function safeHtmlDetailed(html, images = [], allowRemote = false) {
   // The template's owner document has no browsing context. Parse the full document there
   // so head/body attributes survive without loading resources or running mail scripts.
   const template = document.createElement('template');
   const mail = template.content.ownerDocument;
   mail.open(); mail.write(html); mail.close();
+  let blockedRemote = 0;
   const allowed = new Set('HTML HEAD BODY TITLE STYLE A ABBR ADDRESS ARTICLE B BDI BDO BLOCKQUOTE BR CAPTION CENTER CODE COL COLGROUP DD DEL DIV DL DT EM FIGCAPTION FIGURE FONT FOOTER H1 H2 H3 H4 H5 H6 HEADER HR I IMG INS LI MAIN MARK OL P PRE S SECTION SMALL SPAN STRIKE STRONG SUB SUP TABLE TBODY TD TFOOT TH THEAD TR U UL WBR'.split(' '));
   const discard = new Set('SCRIPT IFRAME FRAME FRAMESET OBJECT EMBED SVG MATH FORM INPUT BUTTON TEXTAREA SELECT LINK META BASE TEMPLATE NOSCRIPT'.split(' '));
   const attributes = new Set('class id title style align valign dir lang width height bgcolor background color face size border bordercolor cellpadding cellspacing colspan rowspan hspace vspace nowrap rules frame start type value media'.split(' '));
@@ -680,7 +683,10 @@ function safeHtml(html, images = []) {
     if (dataImage.test(value)) return value;
     try {
       const url = new URL(value.startsWith('//') ? 'https:' + value : value);
-      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+      if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) {
+        if (!allowRemote) { blockedRemote += 1; return ''; }
+        return url.href;
+      }
     } catch (_) {}
     return '';
   }
@@ -740,9 +746,18 @@ function safeHtml(html, images = []) {
       if (child.nodeType !== Node.ELEMENT_NODE) continue;
       if (discard.has(child.tagName)) { child.remove(); continue; }
       if (child.tagName === 'IMG') {
+        const before = blockedRemote;
         const source = imageSource(child.getAttribute('src'));
         const alt = child.getAttribute('alt') || t('defaultImageAlt');
-        if (!source) { child.replaceWith(document.createTextNode(t('imageAlt', {alt}))); continue; }
+        if (!source) {
+          if (blockedRemote > before) {
+            const placeholder = mail.createElement('span');
+            placeholder.setAttribute('style', 'display:inline-block;padding:1px 6px;border:1px dashed #b9c4d4;border-radius:4px;color:#718096;font-size:12px');
+            placeholder.textContent = t('remoteImageBlocked', {alt});
+            child.replaceWith(placeholder);
+          } else child.replaceWith(document.createTextNode(t('imageAlt', {alt})));
+          continue;
+        }
         cleanAttributes(child);
         child.setAttribute('src', source);
         child.setAttribute('alt', alt);
@@ -767,11 +782,14 @@ function safeHtml(html, images = []) {
   // and browser defaults, including table spacing, image dimensions and body margins.
   const policy = mail.createElement('meta');
   policy.httpEquiv = 'Content-Security-Policy';
-  policy.content = "default-src 'none'; img-src data: http: https:; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
+  policy.content = "default-src 'none'; img-src " + (allowRemote ? 'data: http: https:' : 'data:') + "; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'";
   const charset = mail.createElement('meta'); charset.setAttribute('charset', 'utf-8');
   const referrer = mail.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer';
   mail.head.prepend(charset, policy, referrer);
-  return '<!doctype html>' + mail.documentElement.outerHTML;
+  return {html: '<!doctype html>' + mail.documentElement.outerHTML, blocked: blockedRemote};
+}
+function safeHtml(html, images = [], allowRemote = false) {
+  return safeHtmlDetailed(html, images, allowRemote).html;
 }
 function plainTextNode(text) {
   const pre = node('pre');
@@ -911,14 +929,20 @@ function showMessage(message, mode) {
   });
   findBar.append(node('span', '', t('findInMessage')), findInput, prev, next, findStatus);
   const plain = node('button', '', t('plainText')), html = node('button', '', t('htmlBody'));
-  plain.type = html.type = 'button';
-  plain.hidden = !message.text; html.hidden = !message.html;
+  const remoteButton = node('button', 'remote-load', '');
+  plain.type = html.type = remoteButton.type = 'button';
+  plain.hidden = !message.text; html.hidden = !message.html; remoteButton.hidden = true;
+  const allowRemote = message.load_remote_images === true || sessionRemoteImages;
+  remoteButton.addEventListener('click', () => { sessionRemoteImages = true; showMessage(lastMessage, messageMode); });
   function view(m) {
     messageMode = m;
     clearFindMarks(); findRoot = null;
     content.replaceChildren();
     plain.classList.toggle('active', m === 'text'); html.classList.toggle('active', m === 'html');
     if (m === 'html') {
+      const cleaned = safeHtmlDetailed(message.html, message.images, allowRemote);
+      remoteButton.hidden = allowRemote || !cleaned.blocked;
+      remoteButton.textContent = t('loadRemoteImages', {n: cleaned.blocked});
       const frame = document.createElement('iframe');
       frame.title = t('mailHtmlTitle'); frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
       frame.addEventListener('load', () => {
@@ -926,15 +950,16 @@ function showMessage(message, mode) {
         injectIframeFindStyle(frame.contentDocument);
         setFindRoot(frame.contentDocument ? frame.contentDocument.body : null);
       });
-      frame.srcdoc = safeHtml(message.html, message.images); content.append(frame);
+      frame.srcdoc = cleaned.html; content.append(frame);
     } else {
+      remoteButton.hidden = true;
       const pre = plainTextNode(message.text || t('noTextBody'));
       content.append(pre);
       setFindRoot(pre);
     }
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, node('span', 'hint', t('readerHint')));
+  tools.append(plain, html, remoteButton, node('span', 'hint', t(allowRemote ? 'readerHint' : 'readerHintNoRemote')));
   $('reader').append(heading, metadata, tools, findBar, content);
   if (message.attachments.length) { const attachments = node('div', '', t('attachments') + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
   view(messageMode);

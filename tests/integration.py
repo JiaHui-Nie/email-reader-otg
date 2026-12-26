@@ -660,11 +660,11 @@ def run(executable):
             }
         multi_port = unused_port()
         multi_config = temp / 'multi.ini'
-        def account_section(name, max_messages):
+        def account_section(name, max_messages, extra=''):
             return ('[%s]\nserver = 127.0.0.1\nport = %d\nusername = reader@example.test\npassword = %s\n'
-                    'security = none\nrefresh_interval = 1\nmax_messages = %d\n'
-                    % (name, imap.server_address[1], TEST_PASSWORD, max_messages))
-        multi_config.write_text(account_section('imap', 2) + account_section('imap.Work', 1)
+                    'security = none\nrefresh_interval = 1\nmax_messages = %d\n%s'
+                    % (name, imap.server_address[1], TEST_PASSWORD, max_messages, extra))
+        multi_config.write_text(account_section('imap', 2) + account_section('imap.Work', 1, 'load_remote_images = true\n')
                                 + '[http]\nport = %d\nopen_browser = false\n' % multi_port, encoding='utf-8-sig')
         with log_path.open('wb') as output:
             process = launch(executable, multi_config, temp, output)
@@ -675,12 +675,17 @@ def run(executable):
                 data = until(named_ready, 'named account refresh')
                 assert [a['section'] for a in data['accounts']] == ['imap', 'imap.Work'], data['accounts']
                 assert data['accounts'][0]['name'] == '' and data['accounts'][1]['name'] == 'Work', data['accounts']
+                assert data['accounts'][0]['load_remote_images'] is False, data['accounts']
+                assert data['accounts'][1]['load_remote_images'] is True, data['accounts']
                 assert all('password' not in a for a in data['accounts'])
                 assert data['section'] == 'imap.Work' and 'configured' in data
                 code, default_data = request(multi_port, '/api/messages')
                 assert code == 200 and default_data['section'] == 'imap', default_data
                 code, message = request(multi_port, '/api/message/101?section=imap.Work')
                 assert code == 200 and '你好，这是纯文本正文。' in message['text'], message
+                assert message['load_remote_images'] is True, message
+                code, default_message = request(multi_port, '/api/message/101')
+                assert code == 200 and default_message['load_remote_images'] is False, default_message
                 assert request(multi_port, '/api/messages?section=imap.Missing')[0] == 404
                 assert request(multi_port, '/api/refresh?section=imap.Work', method='POST')[0] == 202
                 code, folders = request(multi_port, '/api/folders?section=imap.Work')

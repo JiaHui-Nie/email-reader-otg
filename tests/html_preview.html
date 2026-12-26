@@ -82,6 +82,12 @@ appFrame.addEventListener('load', async () => {
     check(preview.getElementById('hero').naturalWidth === 1 && preview.getElementById('spacer').width === 0, 'CID / Content-Location 图片加载且零尺寸得到保留');
     const fragment = app.safeHtml('<p style="font-size:21px;color:#224466">无文档外壳的邮件</p>');
     check(fragment.includes('font-size: 21px') && fragment.includes('无文档外壳的邮件'), 'HTML 片段也保留内联样式');
+    const blocked = app.safeHtmlDetailed('<img src="https://tracking.invalid/a.png" alt="外链"><div style="background:url(https://tracking.invalid/b.png);width:4px;height:4px"></div><img src="' + pixel + '" alt="内嵌">', []);
+    check(blocked.blocked === 2 && !/tracking\.invalid/.test(blocked.html), '默认拦截外链图片与 CSS 外链背景，内嵌图片保留');
+    check(blocked.html.includes('img-src data:;'), '默认策略进一步收紧 iframe 的 img-src 为 data:');
+    const allowed = app.safeHtmlDetailed('<img src="https://tracking.invalid/a.png" alt="外链"><div style="background:url(https://tracking.invalid/b.png)"></div>', [], true);
+    check(allowed.blocked === 0 && allowed.html.includes('src="https://tracking.invalid/a.png"') && allowed.html.includes('tracking.invalid/b.png'), '显式允许后保留外链图片与 CSS 外链背景');
+    check(allowed.html.includes('img-src data: http: https:'), '允许外链图片时 iframe 的 img-src 才放开 http/https');
 
     const malicious = '<html><head><base href="/forbidden/base"><meta http-equiv="refresh" content="0;url=/forbidden/meta">'
       + '<link rel="stylesheet" href="/forbidden/sheet"><style>@import "/forbidden/import";'
