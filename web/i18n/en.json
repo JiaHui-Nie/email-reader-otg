@@ -52,8 +52,6 @@
   "to": "To: ",
   "date": "Date: ",
   "sentOnBehalf": "Sent on behalf of {sender}",
-  "plainText": "Plain text",
-  "htmlBody": "HTML body",
   "loadRemoteImages": "Load remote images ({n})",
   "remoteImageBlocked": "[Remote image blocked: {alt}]",
   "noTextBody": "This message has no displayable text body.",

@@ -105,7 +105,6 @@
     .meta .addr-address { color: #718096; }
     .tools { margin: 16px 0 14px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
     .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
-    .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
     .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
     .tools input[type="search"] { font-size: 12px; padding: 4px 8px; border: 1px solid #d5dde8; border-radius: 6px; width: 168px; color: #243247; margin-left: 4px; }
     .tools .find-status { color: #718096; font-size: 12px; min-width: 46px; }
@@ -227,7 +226,7 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
-let lastMessage = null, messageMode = 'text', activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
+let lastMessage = null, activeFolder = 'INBOX', subfoldersOpen = false, folderList = [];
 let folderDelimiter = '/', closedFolders = new Set(), folderAccount = null;
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
 let findInput = null, findStatus = null, findRoot = null, findButtons = null, lastFindTerm = '';
@@ -443,7 +442,7 @@ function rerenderUI() {
   updateAccount();
   renderStatus();
   renderList(state ? state.messages : []);
-  if (lastMessage) showMessage(lastMessage, messageMode);
+  if (lastMessage) showMessage(lastMessage);
   if (!$('settingsModal').hidden) renderSettings();
 }
 
@@ -1511,7 +1510,7 @@ function plainTextNode(text) {
   pre.append(document.createTextNode(text.slice(last)));
   return pre;
 }
-/* 正文内查找：在当前纯文本或 HTML 预览中高亮匹配并上下跳转 */
+/* 正文内查找：在当前 HTML 或纯文本正文中高亮匹配并上下跳转 */
 function clearFindMarks() {
   for (const mark of findMarks) {
     const parent = mark.parentNode;
@@ -1598,10 +1597,9 @@ function formatBytes(n) {
   if (n < 1024 * 1024) return (n / 1024).toFixed(1).replace(/\.0$/, '') + ' KB';
   return (n / 1024 / 1024).toFixed(1).replace(/\.0$/, '') + ' MB';
 }
-function showMessage(message, mode) {
+function showMessage(message) {
   lastMessage = message;
   readerUid = message && message.uid != null ? String(message.uid) : '';
-  messageMode = mode || (message.text ? 'text' : message.html ? 'html' : 'text');
   clearFindMarks(); findRoot = null;
   $('reader').replaceChildren();
   const heading = node('h2', '', message.subject || t('noSubject')); heading.id = 'subject';
@@ -1644,40 +1642,34 @@ function showMessage(message, mode) {
     const term = findInput.value.trim();
     if (term !== lastFindTerm) applyFind(term); else stepFind(1);
   });
-  const plain = node('button', '', t('plainText')), html = node('button', '', t('htmlBody'));
   const remoteButton = node('button', 'remote-load', '');
-  plain.type = html.type = remoteButton.type = 'button';
-  plain.hidden = !message.text; html.hidden = !message.html; remoteButton.hidden = true;
+  remoteButton.type = 'button';
+  remoteButton.hidden = true;
   const allowRemote = message.load_remote_images === true || sessionRemoteImages;
   const highFidelity = message.high_fidelity === true;
-  remoteButton.addEventListener('click', () => { sessionRemoteImages = true; showMessage(lastMessage, messageMode); });
-  function view(m) {
-    messageMode = m;
-    clearFindMarks(); findRoot = null;
-    content.replaceChildren();
-    plain.classList.toggle('active', m === 'text'); html.classList.toggle('active', m === 'html');
-    if (m === 'html') {
-      const cleaned = safeHtmlDetailed(message.html, message.images, allowRemote, highFidelity);
-      remoteButton.hidden = allowRemote || !cleaned.blocked;
-      remoteButton.textContent = t('loadRemoteImages', {n: cleaned.blocked});
-      const frame = document.createElement('iframe');
-      frame.title = t('mailHtmlTitle'); frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
-      frame.addEventListener('load', () => {
-        if (!content.contains(frame)) return;
-        injectIframeFindStyle(frame.contentDocument);
-        setFindRoot(frame.contentDocument ? frame.contentDocument.body : null);
-      });
-      frame.srcdoc = cleaned.html; content.append(frame);
-    } else {
-      remoteButton.hidden = true;
-      const visibleText = plainTextDisplay(message.text || '');
-      const pre = plainTextNode(visibleText || t('noTextBody'));
-      content.append(pre);
-      setFindRoot(pre);
-    }
+  const htmlBody = typeof message.html === 'string' ? message.html.trim() : '';
+  remoteButton.addEventListener('click', () => { sessionRemoteImages = true; showMessage(lastMessage); });
+  clearFindMarks(); findRoot = null;
+  content.replaceChildren();
+  if (htmlBody) {
+    const cleaned = safeHtmlDetailed(message.html, message.images, allowRemote, highFidelity);
+    remoteButton.hidden = allowRemote || !cleaned.blocked;
+    remoteButton.textContent = t('loadRemoteImages', {n: cleaned.blocked});
+    const frame = document.createElement('iframe');
+    frame.title = t('mailHtmlTitle'); frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
+    frame.addEventListener('load', () => {
+      if (!content.contains(frame)) return;
+      injectIframeFindStyle(frame.contentDocument);
+      setFindRoot(frame.contentDocument ? frame.contentDocument.body : null);
+    });
+    frame.srcdoc = cleaned.html; content.append(frame);
+  } else {
+    const visibleText = plainTextDisplay(message.text || '');
+    const pre = plainTextNode(visibleText || t('noTextBody'));
+    content.append(pre);
+    setFindRoot(pre);
   }
-  plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, remoteButton, findInput, prev, next, findStatus);
+  tools.append(remoteButton, findInput, prev, next, findStatus);
   $('reader').append(heading, metadata, tools, content);
   if (message.attachments && message.attachments.length) {
     const box = node('div', ''); box.id = 'attachments';
@@ -1701,7 +1693,6 @@ function showMessage(message, mode) {
     }
     $('reader').append(box);
   }
-  view(messageMode);
 }
 function rawMailUrl(uid, section, mailbox) {
   const params = [];

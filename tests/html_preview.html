@@ -146,20 +146,56 @@ appFrame.addEventListener('load', async () => {
     const plainText = plainPre ? plainPre.textContent : '';
     check(plainText === '前文\n\n正文内容\n\n结尾'
       && !/<!--|<!\[|\[if |v:roundrect|-->|\r/.test(plainText),
-      '纯文本模式隐藏 Outlook 条件注释与 VML 标记，并压缩 CRLF 与零宽空格造成的多余空行');
+      '纯文本回退渲染隐藏 Outlook 条件注释与 VML 标记，并压缩 CRLF 与零宽空格造成的多余空行');
+    // 有 HTML 正文时始终显示 HTML：即使纯文本部分带重复内容与条件注释也不展示纯文本
+    app.showMessage({subject: 'HTML 优先', from: '', to: '', date: '',
+      text: ['重复的纯文本', '', '<!--[if !mso]><!-->', '', '重复的纯文本'].join('\r\n'),
+      html: '<!doctype html><html><body><!--[if mso]><v:roundrect>outlook only</v:roundrect><![endif]-->'
+        + '<div style="display:none">隐藏摘要</div><p>可见 HTML 正文</p></body></html>',
+      images: [], attachments: []});
+    const htmlReader = app.document.getElementById('reader');
+    const htmlFrame = htmlReader.querySelector('iframe');
+    check(htmlFrame && !htmlReader.querySelector('pre')
+      && htmlFrame.srcdoc.includes('可见 HTML 正文') && !htmlFrame.srcdoc.includes('v:roundrect'),
+      '同时有纯文本与 HTML 正文时直接显示清理后的 HTML，不显示可能重复的纯文本');
+    const htmlTools = htmlReader.querySelector('.tools');
+    check(!Array.from(htmlTools.querySelectorAll('button')).some(b => ['纯文本', 'HTML 正文', 'Plain text', 'HTML body'].includes(b.textContent))
+      && Array.from(htmlTools.children).every(el => el.tagName !== 'BUTTON' || el.classList.contains('remote-load')
+        || el.textContent === app.t('findPrev') || el.textContent === app.t('findNext')),
+      '正文工具栏不再提供纯文本 / HTML 正文切换按钮');
+    app.showMessage({subject: '仅纯文本', from: '', to: '', date: '', text: '只有纯文本正文', html: '', images: [], attachments: []});
+    const textOnlyReader = app.document.getElementById('reader');
+    check(textOnlyReader.querySelector('pre') && !textOnlyReader.querySelector('iframe')
+      && textOnlyReader.querySelector('pre').textContent === '只有纯文本正文',
+      '没有 HTML 正文的邮件继续以纯文本显示');
+    const plainFind = textOnlyReader.querySelector('.tools input[type="search"]');
+    plainFind.value = '纯文本';
+    app.applyFind('纯文本');
+    check(textOnlyReader.querySelectorAll('pre mark.mail-find').length === 1
+      && textOnlyReader.querySelector('pre mark.mail-find').textContent === '纯文本',
+      '纯文本正文内查找可高亮匹配');
+    app.showMessage({subject: '无正文', from: '', to: '', date: '', text: '', html: '', images: [], attachments: []});
+    check(app.document.querySelector('#reader pre').textContent === app.t('noTextBody')
+      && !app.document.querySelector('#reader iframe'),
+      '没有 HTML 也没有纯文本时显示无正文提示');
+    app.showMessage({subject: 'Outlook 条件注释', from: '', to: '', date: '',
+      text: ['前文', '', '\u200a', '', '<!--[if !mso]><!-->', '', '<!--[if false]><!-->', '', '<!--[if mso]>',
+        '<v:roundrect fillcolor="#0b57d0">', '</v:roundrect>', '<![endif]-->', '', '正文内容', '',
+        '<!--[if false]><!-->', '', '结尾'].join('\r\n'),
+      html: '', images: [], attachments: []});
     const simpleTools = app.document.querySelector('#reader .tools');
     const modeToolButtons = Array.from(simpleTools ? simpleTools.querySelectorAll('button') : [])
       .filter(b => !b.hidden && b.textContent !== app.t('findPrev') && b.textContent !== app.t('findNext'));
     check(simpleTools && !simpleTools.querySelector('.hint, .fidelity-badge')
-      && modeToolButtons.length === 1 && modeToolButtons[0].textContent === app.t('plainText'),
-      '详情工具栏只保留功能性按钮，不显示只读/高保真小字说明');
+      && modeToolButtons.length === 0,
+      '详情工具栏只保留功能性按钮，不显示只读/高保真小字说明与模式切换按钮');
     const toolFindInput = simpleTools.querySelector('input[type="search"]');
     const toolFindButtons = Array.from(simpleTools.querySelectorAll('button')).filter(b => !b.hidden);
     const toolFindStatus = simpleTools.querySelector('.find-status');
     check(!app.document.querySelector('.find-bar') && toolFindInput && toolFindStatus
       && toolFindInput.placeholder === app.t('findInMessage')
-      && toolFindButtons.length === 3 && toolFindButtons[1].textContent === app.t('findPrev')
-      && toolFindButtons[2].textContent === app.t('findNext')
+      && toolFindButtons.length === 2 && toolFindButtons[0].textContent === app.t('findPrev')
+      && toolFindButtons[1].textContent === app.t('findNext')
       && !simpleTools.textContent.includes(app.t('findInMessage')),
       '正文查找输入与上一个/下一个并入工具栏，不再占独立一行，也不显示多余的“正文内查找”文字');
     const fidelitySource = `<!doctype html><html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><head>
@@ -323,8 +359,9 @@ appFrame.addEventListener('load', async () => {
     const packs = await Promise.all(['zh-CN', 'en'].map(async code => (await fetch('/api/i18n/' + code)).json()));
     check(packs.every(pack => !('settingsPreviewNote' in pack) && !('noticeSavePreview' in pack)
       && !('noticeSaved' in pack) && 'noticeApplying' in pack && 'noticeRebindFailed' in pack
-      && !/已保存|saved/i.test(pack.noticeApplying) && !/已保存|saved/i.test(pack.noticeRebindFailed)),
-      '中英文语言包移除预览/重启说明与已保存提示，重新绑定提示不含“已保存”字样');
+      && !/已保存|saved/i.test(pack.noticeApplying) && !/已保存|saved/i.test(pack.noticeRebindFailed)
+      && !('plainText' in pack) && !('htmlBody' in pack)),
+      '中英文语言包移除预览/重启说明、已保存提示与纯文本/HTML 切换文案，重新绑定提示不含“已保存”字样');
     folderDoc.getElementById('settings').click();
     check(await waitFor(() => !modal.hidden && cfg('cfgHttpPort') && cfg('cfgHttpPort').value === httpPort),
       '打开设置后从 /api/settings 回填网页端口');
