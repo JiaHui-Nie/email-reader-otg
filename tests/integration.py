@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select
 import shlex
 import socket
 import socketserver
@@ -168,6 +169,44 @@ class ImapServer(socketserver.ThreadingTCPServer):
     daemon_threads = True
 
 
+class ProxyHandler(socketserver.StreamRequestHandler):
+    def handle(self):
+        request_line = self.rfile.readline(8192)
+        if not request_line.startswith(b'CONNECT '):
+            return
+        target = request_line.split()[1].decode('ascii', 'replace')
+        while True:
+            header = self.rfile.readline(8192)
+            if not header or header in (b'\r\n', b'\n'):
+                break
+        try:
+            upstream = socket.create_connection(('127.0.0.1', self.server.imap_port), timeout=5)
+        except (OSError, ValueError):
+            self.wfile.write(b'HTTP/1.1 502 Bad Gateway\r\n\r\n')
+            return
+        with upstream:
+            self.server.connections.append(target)
+            self.wfile.write(b'HTTP/1.1 200 Connection Established\r\n\r\n')
+            self.wfile.flush()
+            try:
+                while True:
+                    readable, _, _ = select.select([self.request, upstream], [], [], 10)
+                    if not readable:
+                        break
+                    for sock in readable:
+                        data = sock.recv(65536)
+                        if not data:
+                            return
+                        (upstream if sock is self.request else self.request).sendall(data)
+            except OSError:
+                pass
+
+
+class ProxyServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
 def unused_port():
     with socket.socket() as sock:
         sock.bind(('127.0.0.1', 0))
@@ -232,10 +271,10 @@ def find_executable(value=None):
     raise FileNotFoundError('Build with CMake first, or pass --exe /path/to/email')
 
 
-def launch(executable, config, directory, output):
+def launch(executable, config, directory, output, env=None):
     options = {'creationflags': subprocess.CREATE_NEW_PROCESS_GROUP} if os.name == 'nt' else {}
     return subprocess.Popen([str(executable), '--config', str(config), '--no-browser'], cwd=str(directory),
-                            stdout=output, stderr=subprocess.STDOUT, **options)
+                            stdout=output, stderr=subprocess.STDOUT, env=env, **options)
 
 
 def stop(process):
@@ -387,6 +426,57 @@ def run(executable):
             finally:
                 stop(process)
         print('PASS: missing credentials still serve the setup page')
+
+        with ProxyServer(('127.0.0.1', 0), ProxyHandler) as proxy:
+            proxy.connections = []
+            proxy.imap_port = imap.server_address[1]
+            threading.Thread(target=proxy.serve_forever, daemon=True).start()
+            try:
+                proxy_http_port = unused_port()
+                proxy_config = temp / 'proxy.ini'
+                write_config(proxy_config, imap.server_address[1], proxy_http_port)
+                proxy_config.write_text(proxy_config.read_text(encoding='utf-8-sig')
+                    .replace('server = 127.0.0.1', 'server = imap.invalid')
+                    .replace('security = none', 'security = none\nproxy = http://127.0.0.1:%d' % proxy.server_address[1]), encoding='utf-8')
+                with log_path.open('wb') as output:
+                    process = launch(executable, proxy_config, temp, output)
+                    try:
+                        until(lambda: request(proxy_http_port)[1].get('last_success'), 'IMAP via configured proxy')
+                        assert proxy.connections, proxy.connections
+                    finally:
+                        stop(process)
+                print('PASS: [imap] proxy routes IMAP through the configured proxy')
+
+                before = len(proxy.connections)
+                env = dict(os.environ)
+                for key in ('http_proxy', 'HTTP_PROXY', 'all_proxy', 'ALL_PROXY', 'https_proxy', 'HTTPS_PROXY'):
+                    env[key] = 'http://127.0.0.1:%d' % proxy.server_address[1]
+                env['no_proxy'] = env['NO_PROXY'] = 'localhost,127.0.0.1'
+                write_config(proxy_config, imap.server_address[1], proxy_http_port)
+                with log_path.open('wb') as output:
+                    process = launch(executable, proxy_config, temp, output, env=env)
+                    try:
+                        until(lambda: request(proxy_http_port)[1].get('last_success'), 'direct local IMAP with proxy environment')
+                        assert len(proxy.connections) == before, proxy.connections
+                    finally:
+                        stop(process)
+                print('PASS: environment proxy is honored while loopback addresses bypass it')
+
+                proxy_config.write_text(proxy_config.read_text(encoding='utf-8-sig')
+                    .replace('server = 127.0.0.1', 'server = imap.invalid')
+                    .replace('security = none', 'security = none\nproxy = none'), encoding='utf-8')
+                with log_path.open('wb') as output:
+                    process = launch(executable, proxy_config, temp, output, env=env)
+                    try:
+                        until(lambda: 'Cannot resolve IMAP server' in request(proxy_http_port)[1].get('error', ''), 'proxy none overrides environment')
+                    finally:
+                        stop(process)
+                print('PASS: proxy = none disables environment proxy')
+            finally:
+                if sys.exc_info()[0] is not None:
+                    print(log_path.read_text(encoding='utf-8', errors='replace'))
+                proxy.shutdown()
+                proxy.server_close()
 
         write_config(config, imap.server_address[1], http_port)
         config.write_text(config.read_text(encoding='utf-8-sig').replace('refresh_interval = 1', 'refresh_interval = 0'), encoding='utf-8')

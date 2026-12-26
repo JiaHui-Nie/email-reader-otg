@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "mime.hpp"
 #include <curl/curl.h>
+#include <cstdlib>
 #include <limits>
 
 namespace mailapp {
@@ -33,6 +34,32 @@ inline std::string urlEncode(const std::string& s) {
         else out << '%' << std::setw(2) << std::setfill('0') << static_cast<unsigned>(c);
     }
     return out.str();
+}
+inline std::string environmentValue(const char* name) {
+#ifdef _MSC_VER
+    char* buffer = nullptr;
+    std::size_t size = 0;
+    if (_dupenv_s(&buffer, &size, name) != 0 || !buffer) return "";
+    std::string value(buffer);
+    std::free(buffer);
+    return value;
+#else
+    const char* value = std::getenv(name);
+    return value ? value : "";
+#endif
+}
+inline std::string noProxyList() {
+    // Setting CURLOPT_NOPROXY overrides libcurl's environment handling, so merge
+    // no_proxy/NO_PROXY explicitly and keep loopback addresses direct.
+    std::string result = "localhost,127.0.0.1,::1,[::1]";
+    for (const char* name : {"no_proxy", "NO_PROXY"}) {
+        auto value = environmentValue(name);
+        if (!value.empty()) {
+            result += ',';
+            result += value;
+        }
+    }
+    return result;
 }
 
 struct ImapResponse {
@@ -120,7 +147,11 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
     option(CURLOPT_USERNAME, c.username.c_str());
     option(CURLOPT_PASSWORD, c.password.c_str());
     option(CURLOPT_CUSTOMREQUEST, command.c_str());
-    option(CURLOPT_PROXY, "");
+    // Empty proxy uses libcurl's standard environment variables; "none" disables proxying.
+    if (lower(c.proxy) == "none") option(CURLOPT_PROXY, "");
+    else if (!c.proxy.empty()) option(CURLOPT_PROXY, c.proxy.c_str());
+    auto noProxy = noProxyList();
+    option(CURLOPT_NOPROXY, noProxy.c_str());
     option(CURLOPT_NOSIGNAL, 1L);
     option(CURLOPT_CONNECTTIMEOUT, static_cast<long>(std::min(10, c.timeoutSeconds)));
     option(CURLOPT_TIMEOUT, static_cast<long>(c.timeoutSeconds));
@@ -160,7 +191,7 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
 #endif
             default: reason = "IMAP request failed (libcurl " + std::to_string(status) + ')';
         }
-        throw std::runtime_error(reason + ": " + redact(trim(error[0] ? error : curl_easy_strerror(status)), c.password));
+        throw std::runtime_error(reason + ": " + redact(redact(trim(error[0] ? error : curl_easy_strerror(status)), c.password), c.proxy));
     }
     validateImapResponse(response.data, c.password, maxBytes);
     return std::move(response.data);
