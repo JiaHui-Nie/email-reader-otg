@@ -768,6 +768,34 @@ def run(executable):
                 stop(process)
         print('PASS: missing credentials still serve the setup page; i18n manifest and packs served with whitelist validation')
 
+        auto_config = temp / 'auto-generated.ini'
+        assert not auto_config.exists()
+        probe = socket.socket()
+        try:
+            probe.bind(('127.0.0.1', 8080))
+            default_port_free = True
+        except OSError:
+            default_port_free = False
+        finally:
+            probe.close()
+        with log_path.open('wb') as output:
+            process = launch(executable, auto_config, temp, output)
+            try:
+                until(lambda: auto_config.is_file() and auto_config.stat().st_size > 0, 'default config generated')
+                generated = auto_config.read_text(encoding='utf-8')
+                template = (ROOT / 'config.ini').read_text(encoding='utf-8-sig')
+                normalize = lambda text: text.replace('\r\n', '\n')
+                assert normalize(generated) == normalize(template), 'generated config differs from config.ini template'
+                assert generated.startswith('; Save this file as UTF-8') and 'email.exe' not in generated
+                assert re.search(r'^\[http\]', generated, re.M) and generated.index('[http]') < generated.index('[imap]')
+                if default_port_free:
+                    data = until(lambda: request(8080)[1], 'default config setup page')
+                    assert data['configured'] is False, data
+                until(lambda: b'Created default config' in log_path.read_bytes(), 'generated config log')
+            finally:
+                stop(process)
+        print('PASS: missing config.ini is generated with default values and serves the setup page')
+
         base_searches = state.searches
         state.search_delay = 2.0
         refresh_port = unused_port()

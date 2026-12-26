@@ -4,7 +4,7 @@ C++17 编写的轻量控制台程序，支持 Windows、Linux 和 macOS。直接
 
 ## 使用
 
-1. 用记事本打开 **程序同目录的 `config.ini`**，填写 `[imap]` 的 `server`、`username`、`password`。密码通常是邮箱服务商生成的 **IMAP 授权码或应用专用密码**，需要先在邮箱设置中启用 IMAP。
+1. 用文本编辑器打开 **程序同目录的 `config.ini`**（如果文件不存在，直接启动一次程序，会自动生成带注释的默认配置），填写 `[imap]` 的 `server`、`username`、`password`。密码通常是邮箱服务商生成的 **IMAP 授权码或应用专用密码**，需要先在邮箱设置中启用 IMAP。
 2. 核对 `port` 和 `security`。通常使用 `port = 993`、`security = ssl`；如果服务商要求 STARTTLS，使用其指定的端口（通常 143）和 `security = starttls`。
 3. Windows 双击 `email.exe`；Linux、macOS 在终端运行 `./email`。控制台会打印日志及 **http://localhost:8080**，默认自动打开浏览器。保持控制台运行。
 4. 点击邮件阅读正文。程序启动时立即读取一次邮件；之后网页向程序请求列表时，若距上次刷新已达 `refresh_interval` 秒则自动读取，否则直接返回当前列表。也可以点击“刷新”绕过间隔立即刷新。账户设置 `idle = true` 且服务器支持 IMAP `IDLE` 时，程序另建一条连接实时等待服务器推送，有新邮件时立即刷新列表。侧栏通过 IMAP `LIST` 显示服务器上的文件夹，点击可切换；收件箱、已发送、草稿、垃圾箱使用专属图标，其余文件夹归入“我的文件夹”。按 **Ctrl+C** 停止服务。
@@ -12,25 +12,30 @@ C++17 编写的轻量控制台程序，支持 Windows、Linux 和 macOS。直接
 填写示例（请用自己的真实信息替换）：
 
 ```ini
+[http]
+port = 8080
+allow_remote = false
+access_password =
+bind = 0.0.0.0
+open_browser = true
+
 [imap]
 server = imap.example.com
 port = 993
 username = yourname@example.com
 password = your_imap_app_password
 security = ssl
+proxy =
 mailbox = INBOX
-proxy = 
 refresh_interval = 30
 max_messages = 50
 max_message_mb = 20
 timeout = 30
-
-[http]
-port = 8080
-open_browser = true
 ```
 
-`server` 填主机名，不带 `https://`、`imaps://` 或路径。`config.ini` 保存为 UTF-8，值不加引号；以 `;` 或 `#` 开头的整行是注释，值里面的 `;`、`#`、`=` 保留原样。修改配置后重新启动程序。
+`server` 填主机名，不带 `https://`、`imaps://` 或路径。`config.ini` 保存为 UTF-8，值不加引号；以 `;` 或 `#` 开头的整行是注释，值里面的 `;`、`#`、`=` 保留原样。修改配置后重新启动程序。配置项排列顺序与程序内设置界面一致：先 `[http]` 本地服务，再 `[imap]` 邮箱账户。
+
+程序启动时，如果找不到 `config.ini`（或 `--config` 指定的文件），会按默认值自动生成一份完整的带注释配置文件（仅本机访问、网页端口 8080、空邮箱账号，之后可正常进入未配置提示页），并在控制台打印生成路径；如果该位置无法写入，则报错退出。已有的配置文件不会被改写。
 
 **多账户**：`[imap]` 为默认账户，保持与旧配置完全兼容；需要多个邮箱时，增加 `[imap.<名称>]` 段（如 `[imap.Work]`），每段填写各自的连接与刷新参数。同一段内不允许重复键，不同段之间允许同名键。侧栏顶部账户名右侧的下拉箭头可切换当前账户，一次查看一个账户的邮件；设置弹窗的账户标签页按段名显示。未提供 `[imap]` 时，程序直接使用命名账户。
 
@@ -40,13 +45,18 @@ open_browser = true
 
 | 配置项 | 说明 |
 | --- | --- |
+| `[http] port` | 本地网页端口，默认 8080；占用时更换 |
+| `allow_remote` | 是否为局域网其他设备开放网页访问，默认 `false`，只监听 `127.0.0.1` |
+| `access_password` | 开放远程访问时的登录密码；`allow_remote = true` 时必须填写，否则程序拒绝启动 |
+| `bind` | 远程访问时监听的 IP 地址，默认 `0.0.0.0`（监听所有网卡），也可填本机某个网卡的 IP；仅接受 IP 地址 |
+| `open_browser` | 是否启动时自动打开默认浏览器，`true` 或 `false` |
 | `[imap] server` | IMAP 服务器主机名或 IP 地址 |
 | `port` | IMAP 端口，默认 993 |
 | `username` | 邮箱账号，通常是完整邮箱地址 |
 | `password` | IMAP 授权密码，保存在本地配置文件中 |
 | `security` | `ssl`（加密直连）、`starttls`（强制升级加密）；`none` 供本地测试服务器使用 |
-| `mailbox` | 邮件文件夹，默认 `INBOX`；非 ASCII 文件夹名需填写服务器使用的 IMAP 名称 |
 | `proxy` | IMAP 代理，默认空：遵循 `http_proxy` / `https_proxy` / `ALL_PROXY` / `no_proxy` 环境变量；可填代理 URL（如 `http://127.0.0.1:7890`）或 `none` 禁用代理；本机地址始终直连 |
+| `mailbox` | 邮件文件夹，默认 `INBOX`；非 ASCII 文件夹名需填写服务器使用的 IMAP 名称 |
 | `refresh_interval` | 最小刷新间隔，单位秒，1–86400；网页请求列表时若距上次刷新达到该间隔才读取邮箱，启动时立即刷新一次；手动刷新不受此限制 |
 | `max_messages` | 展示最新多少封邮件，默认 50，范围 1–200 |
 | `max_message_mb` | 单封邮件正文与内嵌图片的下载上限（不含附件），默认 20 MB |
@@ -55,11 +65,6 @@ open_browser = true
 | `load_remote_images` | 每个账户独立设置；`false`（默认）不加载 HTML 中的外链图片与 CSS 外链背景，`true` 直接加载 |
 | `high_fidelity` | 每个账户独立设置；`true` 启用高保真 HTML 预览（外链 CSS、网络字体、内联 SVG、VML / Outlook 条件注释），默认 `false` |
 | `idle` | 每个账户独立设置；`true` 且服务器 `CAPABILITY` 含 `IDLE` 时用独立连接实时监听新邮件，收到推送立即刷新（不受刷新间隔限制），服务器不支持时自动回退为请求驱动刷新，默认 `false` |
-| `[http] port` | 本地网页端口，默认 8080；占用时更换 |
-| `open_browser` | 是否启动时自动打开默认浏览器，`true` 或 `false` |
-| `allow_remote` | 是否为局域网其他设备开放网页访问，默认 `false`，只监听 `127.0.0.1` |
-| `access_password` | 开放远程访问时的登录密码；`allow_remote = true` 时必须填写，否则程序拒绝启动 |
-| `bind` | 远程访问时监听的 IP 地址，默认 `0.0.0.0`（监听所有网卡），也可填本机某个网卡的 IP；仅接受 IP 地址 |
 
 网页地址为 `http://localhost:端口`，也可以访问 `http://127.0.0.1:端口`。默认服务只监听 `127.0.0.1`，仅本机可访问。配置文件和密码不会通过网页接口提供，日志不输出密码。HTML 正文经过清理，在受限制的 iframe 内显示，不执行邮件脚本；附件只列出名称与大小，按需点击下载（浏览器直接保存，程序不落盘），支持 RFC 2231 的 `filename*` / `filename*0*` 中文及分段文件名。
 
@@ -72,7 +77,7 @@ open_browser = true
 ## 文件与运行环境
 
 - `email.exe` / `email`：对应操作系统和 CPU 架构构建的程序，Windows EXE 不能直接用于 Linux、macOS。
-- 根目录的 `config.ini`：配置模板，构建时自动复制到程序同目录；已有的运行配置会保留。
+- 根目录的 `config.ini`：配置模板，构建时自动复制到程序同目录；已有的运行配置会保留。程序启动时若同目录没有 `config.ini`，会自动生成同样内容的默认配置。
 - `web/index.html`：本地网页，须随程序保留 `web` 目录。
 - `web/i18n/`：界面语言包。`manifest.json` 列出可用语言，每种语言对应一个 JSON 文件（键名与网页文案一一对应）；新增语言只需添加 JSON 并在清单登记，无需修改 C++ 或 HTML。网页默认按浏览器语言自动选择，可在「设置 → 本地服务 → 界面语言」中切换，偏好保存在当前浏览器。
 - `src/`：C++ 源代码。
@@ -123,7 +128,7 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --parallel
 ```
 
-Windows 输出通常为 `build/Release/email.exe`（Visual Studio）或 `build/email.exe`（MinGW）；Linux、macOS 为 `build/email`。网页自动复制到程序旁的 `web` 目录，根目录的 `config.ini` 作为模板自动复制到程序同目录。输出目录已有 `config.ini` 时保留原文件，后续构建不会覆盖；请在程序同目录的配置中填写或修改账号。若要重新使用模板，可先备份并移走输出目录的 `config.ini`，再构建。可以把程序、`web`、`config.ini` 和 `licenses` 一起放进 U 盘。
+Windows 输出通常为 `build/Release/email.exe`（Visual Studio）或 `build/email.exe`（MinGW）；Linux、macOS 为 `build/email`。网页自动复制到程序旁的 `web` 目录，根目录的 `config.ini` 作为模板自动复制到程序同目录。输出目录已有 `config.ini` 时保留原文件，后续构建不会覆盖；请在程序同目录的配置中填写或修改账号。若要恢复默认配置，备份并移走输出目录的 `config.ini` 后重新启动程序（或重新构建）即可，程序会自动生成默认配置。可以把程序、`web`、`config.ini` 和 `licenses` 一起放进 U 盘。
 
 可用 `cmake --install build --config Release --prefix build/portable` 将程序、网页和许可证汇集到 `build/portable/`，再手动放入自己的配置。如果使用动态 libcurl，还需按所选库和平台准备运行时依赖。
 

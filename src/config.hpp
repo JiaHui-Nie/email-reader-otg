@@ -68,6 +68,63 @@ inline std::string displayNameForSection(const std::string& section) {
     return name.empty() ? section : name;
 }
 
+inline std::string defaultConfigText() {
+    return R"CONFIG(; Save this file as UTF-8. Values are not quoted; # and ; inside values are literal.
+; Restart the program after editing this file. Lines starting with ; or # are comments.
+
+[http]
+; Web port for the local page.
+port = 8080
+; Allow phones and other devices on the same network to open the page;
+; false (default) listens on 127.0.0.1 only.
+; Remote access requires access_password; traffic is plain HTTP, so use only trusted networks.
+allow_remote = false
+; Login password for remote access; required when allow_remote = true.
+access_password = 
+; IP address to listen on when allow_remote = true; 0.0.0.0 listens on all interfaces.
+bind = 0.0.0.0
+; Open the default browser automatically on startup.
+open_browser = true
+
+[imap]
+; Hostname only, for example imap.qq.com or imap.163.com
+server = 
+port = 993
+username = 
+; Use the IMAP authorization/app password supplied by your mailbox provider.
+password = 
+; ssl = implicit TLS (usually 993); starttls = required STARTTLS (usually 143).
+security = ssl
+; Optional proxy: empty uses http_proxy/https_proxy/ALL_PROXY environment variables;
+; set a URL such as http://127.0.0.1:7890, or `none` to disable proxying. Local addresses bypass the proxy.
+proxy = 
+; Mailbox folder to read first, usually INBOX; non-ASCII names use the IMAP folder name.
+mailbox = INBOX
+; Minimum refresh interval in seconds (1-86400).
+refresh_interval = 30
+max_messages = 50
+max_message_mb = 20
+; Attachment download limit per file; attachments do not count toward max_message_mb.
+max_attachment_mb = 50
+timeout = 30
+; HTML mode blocks remote images by default; set true for this account to load them directly.
+load_remote_images = false
+; High-fidelity HTML mode (default false): keep external CSS, web fonts, inline SVG and Outlook VML/comments.
+high_fidelity = false
+; Real-time new-mail push via IMAP IDLE (default false; needs server IDLE support, falls back to polling).
+idle = false
+
+; Additional accounts use named sections such as [imap.Work], with the same keys
+; as [imap]. A section name is shown in the sidebar account switcher and settings.
+; [imap.Work]
+; server = imap.example.com
+; port = 993
+; username = work@example.com
+; password = your_imap_app_password
+; security = ssl
+)CONFIG";
+}
+
 inline AppConfig loadConfig(const fs::path& path) {
     auto text = readFile(path);
     if (text.find('\0') != std::string::npos) throw std::runtime_error("config.ini: NUL bytes are not allowed");
@@ -149,5 +206,22 @@ inline AppConfig loadConfig(const fs::path& path) {
         return (lower(a.section) == "imap") > (lower(b.section) == "imap");
     });
     return app;
+}
+
+// Loads config.ini, first writing the commented default template when the file does not exist yet.
+inline AppConfig loadOrCreateConfig(const fs::path& path) {
+    std::error_code ec;
+    bool exists = fs::exists(path, ec);
+    if (ec) throw std::runtime_error("Cannot check config file: " + path.u8string() + ": " + ec.message());
+    if (!exists) {
+        auto text = defaultConfigText();
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        if (!out) throw std::runtime_error("Cannot create default config file: " + path.u8string());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+        out.close();
+        if (!out) throw std::runtime_error("Cannot write default config file: " + path.u8string());
+        log("INFO", "Created default config: " + path.u8string());
+    }
+    return loadConfig(path);
 }
 }

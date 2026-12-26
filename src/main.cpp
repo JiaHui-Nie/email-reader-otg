@@ -387,7 +387,7 @@ int run(const std::vector<fs::path>& arguments) {
         else if (arg == "--no-browser") noBrowser = true;
         else throw std::runtime_error("Usage: email [--config path] [--no-browser]");
     }
-    auto config = loadConfig(configPath);
+    auto config = loadOrCreateConfig(configPath);
     auto page = readFile(directory / "web" / "index.html");
     auto i18nDir = directory / "web" / "i18n";
     Json i18nManifest = Json::array();
