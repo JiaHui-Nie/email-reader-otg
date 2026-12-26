@@ -2,8 +2,7 @@
 #include <functional>
 #include <random>
 #include <set>
-#include "imap.hpp"
-#include "idle.hpp"
+#include "backend.hpp"
 #include "platform.hpp"
 #include "../third_party/httplib.h"
 #include "../third_party/json.hpp"
@@ -55,6 +54,7 @@ inline std::string downloadDisposition(const std::string& filename, const std::s
 // older pages are requested with the before_uid cursor.
 inline constexpr std::size_t kPageSize = 50;
 inline constexpr std::size_t kMaxPageLimit = 500;
+inline constexpr const char* kAccountNotConfigured = "Configure the mail account first";
 
 struct MailboxCache {
     std::mutex mutex;
@@ -94,7 +94,7 @@ struct AccountState {
     int activeJobs = 0;
     bool stopping = false;
     std::mutex watcherMutex;
-    std::unique_ptr<IdleWatcher> watcher;
+    std::unique_ptr<MailWatcher> watcher;
 
     AccountState(Redactor redactor, Config c) : redact(std::move(redactor)), config(std::move(c)) {
         cacheFor(config.mailbox);
@@ -138,16 +138,17 @@ struct AccountState {
         std::string failure;
         try {
             log("INFO", "Refreshing " + cfg.section + " / " + mailbox + " at " + cfg.server + ':' + std::to_string(cfg.imapPort));
-            // Only the UID list is refreshed here; headers of the newest page are
-            // fetched now and older pages are fetched on demand when the user loads more.
-            ids = fetchInboxIds(cfg);
+            // Only the message ID list is refreshed here; headers of the newest page
+            // are fetched now and older pages are fetched on demand when the user loads more.
+            const auto& backend = mailBackend(cfg);
+            ids = backend.messageIds(cfg);
             std::vector<std::uint64_t> page(ids.begin(), ids.begin() + static_cast<std::ptrdiff_t>(std::min(ids.size(), kPageSize)));
             std::vector<std::uint64_t> missing;
             {
                 std::lock_guard<std::mutex> lock(cache->mutex);
                 for (auto uid : page) if (!cache->headers.count(uid)) missing.push_back(uid);
             }
-            if (!missing.empty()) firstPage = fetchHeadersForIds(cfg, missing);
+            if (!missing.empty()) firstPage = backend.headersForIds(cfg, missing);
             auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
             log("INFO", cfg.section + " / " + mailbox + " refreshed: " + std::to_string(ids.size()) + " messages, " +
                 std::to_string(missing.size()) + " headers fetched (" + std::to_string(elapsed) + " ms)");
@@ -190,7 +191,7 @@ struct AccountState {
             for (auto uid : slice) if (!cache->headers.count(uid)) missing.push_back(uid);
         }
         if (!missing.empty() && cfg.ready()) {
-            auto fetched = fetchHeadersForIds(cfg, missing);
+            auto fetched = mailBackend(cfg).headersForIds(cfg, missing);
             std::lock_guard<std::mutex> lock(cache->mutex);
             for (const auto& item : fetched) cache->headers[item.uid] = item;
         }
@@ -237,7 +238,7 @@ struct AccountState {
         std::vector<std::uint64_t> found;
         std::string failure;
         try {
-            found = fetchSearchIds(cfg, query);
+            found = mailBackend(cfg).searchIds(cfg, query);
         } catch (const std::exception& e) {
             failure = redact(e.what());
             log("ERROR", cfg.section + " / " + mailbox + " search: " + failure);
@@ -255,11 +256,11 @@ struct AccountState {
     }
     bool setSeen(const std::string& mailbox, std::uint64_t uid, bool seen) {
         auto cfg = scopedConfig(mailbox);
-        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
         auto cache = cacheFor(mailbox);
         // Serialize with refreshes so an in-flight refresh cannot write back the old flag.
         std::lock_guard<std::mutex> serialize(cache->refreshMutex);
-        markMessageSeen(cfg, uid, seen);
+        mailBackend(cfg).markSeen(cfg, uid, seen);
         std::lock_guard<std::mutex> lock(cache->mutex);
         auto found = cache->headers.find(uid);
         if (found == cache->headers.end()) return false;
@@ -274,7 +275,8 @@ struct AccountState {
                 std::chrono::steady_clock::now() - foldersStamp < std::chrono::seconds(60)) return foldersCache;
             generation = foldersGeneration;
         }
-        auto list = fetchFolders(configSnapshot());
+        auto cfg = configSnapshot();
+        auto list = mailBackend(cfg).folders(cfg);
         Json folders = Json::array();
         for (const auto& folder : list.folders) folders.push_back({{"name", folder.name}, {"attributes", folder.attributes}});
         Json result = {{"delimiter", list.delimiter}, {"folders", std::move(folders)}};
@@ -289,7 +291,7 @@ struct AccountState {
         return result;
     }
     void stopWatcher() {
-        std::unique_ptr<IdleWatcher> old;
+        std::unique_ptr<MailWatcher> old;
         {
             std::lock_guard<std::mutex> lock(watcherMutex);
             old = std::move(watcher);
@@ -299,9 +301,12 @@ struct AccountState {
     void replaceWatcher(const Config& cfg) {
         stopWatcher();
         if (!cfg.idle || !cfg.ready()) return;
-        auto fresh = std::make_unique<IdleWatcher>(cfg, [this] {
+        const auto& backend = mailBackend(cfg);
+        if (!backend.supportsPush()) return;
+        auto fresh = backend.createWatcher(cfg, [this] {
             cacheFor(configSnapshot().mailbox)->stale = true;
         });
+        if (!fresh) return;
         {
             std::lock_guard<std::mutex> lock(watcherMutex);
             watcher = std::move(fresh);
@@ -568,11 +573,12 @@ public:
         auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
-        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
         auto scoped = cfg;
         scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
         log("INFO", "Reading message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
-        auto parts = fetchBodyStructure(scoped, uid);
+        const auto& backend = mailBackend(scoped);
+        auto parts = backend.bodyStructure(scoped, uid);
         if (parts.empty()) throw std::runtime_error("Message has no readable body parts");
         auto bodyLimit = static_cast<std::uint64_t>(scoped.maxMessageMb) * 1024 * 1024;
         std::uint64_t planned = 0;
@@ -585,8 +591,8 @@ public:
             planned += part.size;
             sections.push_back(part.section);
         }
-        auto headerRaw = fetchHeaderFields(scoped, uid);
-        auto literals = fetchPartLiterals(scoped, uid, sections, static_cast<std::size_t>(bodyLimit));
+        auto headerRaw = backend.headerFields(scoped, uid);
+        auto literals = backend.partLiterals(scoped, uid, sections, static_cast<std::size_t>(bodyLimit));
         MessageBody body;
         buildMessageBody(parts, literals, body);
         auto attachments = Json::array();
@@ -617,10 +623,11 @@ public:
         auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
-        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
         auto scoped = cfg;
         scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
-        auto parts = fetchBodyStructure(scoped, uid);
+        const auto& backend = mailBackend(scoped);
+        auto parts = backend.bodyStructure(scoped, uid);
         auto found = std::find_if(parts.begin(), parts.end(), [&](const MimePart& part) {
             return part.attachment && part.section == partId;
         });
@@ -634,14 +641,14 @@ public:
         result.contentType = std::regex_match(found->mediaType, safeType) && found->mediaType != "text/html" &&
             found->mediaType != "application/xhtml+xml" && found->mediaType != "image/svg+xml"
             ? found->mediaType : "application/octet-stream";
-        result.data = decodeTransferEncoding(fetchAttachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
+        result.data = decodeTransferEncoding(backend.attachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
         return result;
     }
     Json setSeen(const std::string& section, const std::string& mailbox, std::uint64_t uid, bool seen) {
         auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
-        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
         auto target = mailbox.empty() ? cfg.mailbox : mailbox;
         log("INFO", "Marking message UID " + std::to_string(uid) + " as " + (seen ? "read" : "unread") +
             " in " + cfg.section + " / " + target);
@@ -655,11 +662,11 @@ public:
         auto state = find(section);
         if (!state) throw std::runtime_error("Unknown account section");
         auto cfg = state->configSnapshot();
-        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        if (!cfg.ready()) throw std::runtime_error(kAccountNotConfigured);
         auto scoped = cfg;
         scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
         log("INFO", "Downloading original message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
-        auto data = fetchMessage(scoped, uid);
+        auto data = mailBackend(scoped).fullMessage(scoped, uid);
         FetchRecord record;
         record.uid = uid;
         record.literal = data;
@@ -1120,7 +1127,7 @@ int run(const std::vector<fs::path>& arguments) {
                 respond(response, service.setSeen(section, request.get_param_value("mailbox"), uid, body["seen"].get<bool>()));
             } catch (const std::exception& e) {
                 auto error = service.redact(e.what());
-                if (error == "Configure the IMAP account first") { respond(response, {{"error", error}}, 503); return; }
+                if (error == kAccountNotConfigured) { respond(response, {{"error", error}}, 503); return; }
                 log("ERROR", error);
                 respond(response, {{"error", error}}, 502);
             }
@@ -1129,7 +1136,7 @@ int run(const std::vector<fs::path>& arguments) {
             auto section = request.get_param_value("section");
             try {
                 if (service.requestRefresh(section, request.get_param_value("mailbox"))) respond(response, {{"ok", true}}, 202);
-                else respond(response, {{"error", "Configure the IMAP account first"}}, 503);
+                else respond(response, {{"error", kAccountNotConfigured}}, 503);
             } catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 404); }
         }));
         server.set_error_handler([](const httplib::Request&, httplib::Response& response) {

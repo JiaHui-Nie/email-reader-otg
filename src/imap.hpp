@@ -1,6 +1,5 @@
 #pragma once
-#include "config.hpp"
-#include "mime.hpp"
+#include "mail.hpp"
 #include <curl/curl.h>
 #include <cstdlib>
 #include <limits>
@@ -361,11 +360,6 @@ inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
     }
     return records;
 }
-struct MailItem {
-    std::uint64_t uid = 0, size = 0;
-    bool seen = false;
-    std::string subject, from, sender, to, date;
-};
 inline MailItem makeMailItem(const FetchRecord& record) {
     auto h = parseHeaders(record.literal);
     MailItem item;
@@ -602,9 +596,7 @@ inline std::string fetchAttachmentPart(const Config& config, std::uint64_t uid, 
     }
     throw std::runtime_error("Attachment part was not returned; it may have been removed");
 }
-struct FolderInfo {
-    std::string name, attributes;
-};
+// Shared FolderInfo / FolderList types live in mail.hpp.
 inline std::string parseImapAtom(const std::string& raw, std::size_t& pos, const std::string& password) {
     if (pos >= raw.size()) throw std::runtime_error("Truncated IMAP LIST response");
     if (raw[pos] == '(') {
@@ -655,10 +647,6 @@ inline std::string parseImapAtom(const std::string& raw, std::size_t& pos, const
     if (out.empty()) throw std::runtime_error("IMAP command rejected: " + redact(raw.substr(pos), password));
     return out;
 }
-struct FolderList {
-    std::string delimiter;
-    std::vector<FolderInfo> folders;
-};
 inline FolderList fetchFolders(const Config& config) {
     auto raw = requestImap(config, "LIST \"\" \"*\"", 4 * 1024 * 1024);
     FolderList result;
