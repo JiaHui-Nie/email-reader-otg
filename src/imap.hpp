@@ -214,9 +214,16 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
     // short literal arrives in one read. A NOOP on the same connection drains
     // that metadata before the response is parsed (UID may follow the literal).
     if (status == CURLE_OK && starts(command, "UID FETCH ")) {
+        // libcurl can deliver the FETCH tagged completion and trailing UID
+        // during the NOOP perform, so keep appending to the same response but
+        // give the drained metadata its own allowance and error buffer.
+        char drainError[CURL_ERROR_SIZE]{};
         option(CURLOPT_CUSTOMREQUEST, "NOOP");
-        error[0] = '\0';
+        option(CURLOPT_ERRORBUFFER, drainError);
+        response.limit = maxBytes + 262144;
         status = curl_easy_perform(curl);
+        response.limit = maxBytes;
+        if (status != CURLE_OK && drainError[0]) std::copy_n(drainError, CURL_ERROR_SIZE, error);
     }
     connection.detachCallbacks();
     if (response.tooLarge) throw std::runtime_error("IMAP response exceeds the configured size limit");
