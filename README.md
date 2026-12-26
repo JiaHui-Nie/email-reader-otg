@@ -43,6 +43,8 @@ If `config.ini` (or the file given with `--config`) is not found at startup, the
 
 **Search**: the search box above the message list runs IMAP `UID SEARCH CHARSET UTF-8` on the current account and folder, matching subject, sender, recipients and body text; results respect the latest-message limit and refresh interval, and clearing the box restores the list. With a message open, "Find in message" above the body or `Ctrl+F` highlights matches in the current plain-text / HTML preview and moves between them.
 
+**Message header and time display**: when a message carries a `Sender` header different from `From` (sent on behalf of someone else), a gray note is shown above the sender line. In the From/To lines the user name (display name or local part) is shown in black while the address/domain remains gray. Message dates are converted to the browser's time zone and formatted with `YYYY-MM-DD HH:mm` by default; in "Settings → Local service" you can choose the time zone (browser, UTC or the original mail time zone) and edit the time format separately (tokens `YYYY`, `YY`, `MM`, `DD`, `HH`, `hh`, `mm`, `ss`, `A`). These display preferences are saved in the current browser.
+
 ## Settings
 
 | Setting | Description |

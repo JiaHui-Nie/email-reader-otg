@@ -12,7 +12,8 @@ using Json = nlohmann::json;
 
 inline Json itemJson(const MailItem& item) {
     return {{"uid", std::to_string(item.uid)}, {"subject", item.subject}, {"from", item.from},
-            {"to", item.to}, {"date", item.date}, {"seen", item.seen}, {"size", item.size}};
+            {"sender", item.sender}, {"to", item.to}, {"date", item.date},
+            {"seen", item.seen}, {"size", item.size}};
 }
 inline Json accountJson(const Config& c) {
     return {{"section", c.section}, {"name", c.name}, {"account", c.username},

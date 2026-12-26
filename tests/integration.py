@@ -349,7 +349,7 @@ class MockImap(socketserver.StreamRequestHandler):
                             response.append(message)
                         if want_headers:
                             literal = message.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n'
-                            response.append((' BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)] {%d}\r\n' % len(literal)).encode('ascii'))
+                            response.append((' BODY[HEADER.FIELDS (DATE FROM TO SUBJECT SENDER)] {%d}\r\n' % len(literal)).encode('ascii'))
                             response.append(literal)
                         for section in sections:
                             parts = mime_parts(message)[1]
@@ -557,6 +557,7 @@ def run(executable):
 
                 status, message = request(http_port, '/api/message/101')
                 assert status == 200, message
+                assert message['sender'] == '', message
                 assert '你好，这是纯文本正文。' in message['text'], message
                 assert '这是网页正文' in message['html'], message
                 assert len(message['attachments']) == 1, message
@@ -907,7 +908,7 @@ def run(executable):
         with state.lock:
             state.messages[101] = sample_message()
             state.folder_messages['Work/Projects'] = {
-                901: b'From: boss@example.test\r\nSubject: project plan\r\n\r\nhello\r\n'
+                901: b'From: boss@example.test\r\nSender: assistant@example.test\r\nSubject: project plan\r\n\r\nhello\r\n'
             }
             state.folder_messages['Work/Projects/2026'] = {
                 902: b'From: boss@example.test\r\nSubject: 2026 roadmap\r\n\r\nnext year\r\n'
@@ -951,7 +952,7 @@ def run(executable):
                 assert code == 200 and work['mailbox'] == 'Work/Projects', work
                 assert [m['uid'] for m in work['messages']] == ['901'], work
                 code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
-                assert code == 200 and body['subject'] == 'project plan', body
+                assert code == 200 and body['subject'] == 'project plan' and body['sender'] == 'assistant@example.test', body
                 code, nested = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects%2F2026')
                 assert code == 200 and nested['mailbox'] == 'Work/Projects/2026', nested
                 assert [m['uid'] for m in nested['messages']] == ['902'], nested

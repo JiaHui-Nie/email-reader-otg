@@ -244,6 +244,50 @@ appFrame.addEventListener('load', async () => {
     await new Promise(resolve => setTimeout(resolve, 2300));
     check(listTitle.textContent === expectedFolder && listTitle.textContent !== expectedInbox,
       '刷新与定时轮询后列表标题保持所选文件夹，不会回到收件箱');
+    // 时间格式、时区设置与发件人/收件人样式
+    const rawDate = 'Fri, 11 Dec 2026 11:00:00 +0800';
+    check(app.formatMailDate(rawDate, 'utc', 'YYYY-MM-DD HH:mm') === '2026-12-11 03:00', '时间可按 UTC 格式化');
+    check(app.formatMailDate(rawDate, 'original', 'YYYY/MM/DD HH:mm:ss') === '2026/12/11 11:00:00',
+      '时间可按邮件原始时区与自定义格式显示');
+    const localDate = new Date(rawDate);
+    const localExpected = `${localDate.getFullYear()}-${String(localDate.getMonth() + 1).padStart(2, '0')}-${String(localDate.getDate()).padStart(2, '0')} `
+      + `${String(localDate.getHours()).padStart(2, '0')}:${String(localDate.getMinutes()).padStart(2, '0')}`;
+    check(app.formatMailDate(rawDate, 'browser', 'YYYY-MM-DD HH:mm') === localExpected, '默认按浏览器时区格式化邮件时间');
+    const tzSelect = folderDoc.getElementById('cfgTimezone');
+    const formatInput = folderDoc.getElementById('cfgTimeFormat');
+    check(await waitFor(() => tzSelect && tzSelect.options.length === 3 && formatInput && formatInput.value === 'YYYY-MM-DD HH:mm'),
+      '设置界面提供时区与时间格式选项');
+    check(Array.from(tzSelect.options).map(option => option.value).join(',') === 'browser,utc,original',
+      '时区可选浏览器时区、UTC 或邮件原始时区');
+    app.showMessage({subject: '代发测试', from: 'OpenAI <noreply@tm.openai.com>', sender: 'assistant@example.test',
+      to: 'javierhnye@gmail.com', date: rawDate, text: 'body', html: '', images: [], attachments: []});
+    const meta = app.document.querySelector('#reader .meta');
+    const note = meta.querySelector('.on-behalf');
+    check(note && note.textContent === app.t('sentOnBehalf', {sender: 'assistant@example.test'})
+      && note.nextElementSibling && note.nextElementSibling.textContent.startsWith(app.t('from')),
+      '代发邮件的发件人上方显示代发说明');
+    check(folderDoc.defaultView.getComputedStyle(note).color === 'rgb(138, 151, 168)', '代发说明使用灰色文字');
+    const names = Array.from(meta.querySelectorAll('.addr-name')).map(el => el.textContent);
+    check(JSON.stringify(names) === JSON.stringify(['OpenAI', 'javierhnye']), '发件人与收件人用户名单独显示');
+    check(folderDoc.defaultView.getComputedStyle(meta.querySelector('.addr-name')).color === 'rgb(17, 24, 39)'
+      && folderDoc.defaultView.getComputedStyle(meta.querySelector('.addr-address')).color === 'rgb(113, 128, 150)',
+      '用户名使用黑色，地址与域名保持灰色');
+    check(meta.textContent.includes('OpenAI <noreply@tm.openai.com>') && meta.textContent.includes('javierhnye@gmail.com'),
+      '发件人与收件人的完整地址保持可读');
+    app.showMessage({subject: '同一发件人', from: 'OpenAI <noreply@tm.openai.com>', sender: 'OpenAI <noreply@tm.openai.com>',
+      to: 'javierhnye@gmail.com', date: rawDate, text: 'body', html: '', images: [], attachments: []});
+    check(!app.document.querySelector('#reader .meta .on-behalf'), '代发人与发件人相同时不显示代发说明');
+    app.showMessage({subject: '代发测试', from: 'OpenAI <noreply@tm.openai.com>', sender: 'assistant@example.test',
+      to: 'javierhnye@gmail.com', date: rawDate, text: 'body', html: '', images: [], attachments: []});
+    tzSelect.value = 'utc';
+    tzSelect.dispatchEvent(new Event('change', {bubbles: true}));
+    formatInput.value = 'YYYY/MM/DD HH:mm';
+    formatInput.dispatchEvent(new Event('change', {bubbles: true}));
+    check(app.localStorage.getItem('email-reader-timezone') === 'utc'
+      && app.localStorage.getItem('email-reader-time-format') === 'YYYY/MM/DD HH:mm',
+      '时区与时间格式设置保存在当前浏览器');
+    check(await waitFor(() => app.document.querySelector('#reader .meta').textContent.includes('2026/12/11 03:00')),
+      '修改时区与时间格式后正文时间即时更新');
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';
