@@ -65,7 +65,7 @@ inline std::string noProxyList() {
 struct ImapResponse {
     std::string data;
     std::size_t limit;
-    std::size_t lastHeaderStart = 0, lastHeaderSize = 0;
+    std::size_t echoStart = 0, echoSize = 0, echoMatched = 0;
     bool tooLarge = false, allocationFailed = false;
 };
 inline std::size_t receiveImapResponse(char* data, std::size_t size, std::size_t count, void* context) noexcept {
@@ -85,9 +85,11 @@ inline std::size_t receiveImapResponse(char* data, std::size_t size, std::size_t
 }
 inline std::size_t receiveImapHeader(char* data, std::size_t size, std::size_t count, void* context) noexcept {
     auto& response = *static_cast<ImapResponse*>(context);
-    response.lastHeaderStart = response.data.size();
+    auto start = response.data.size();
     auto received = receiveImapResponse(data, size, count, context);
-    response.lastHeaderSize = received;
+    response.echoStart = start;
+    response.echoSize = received;
+    response.echoMatched = 0;
     return received;
 }
 inline std::size_t receiveImapBody(char* data, std::size_t size, std::size_t count, void* context) noexcept {
@@ -97,15 +99,25 @@ inline std::size_t receiveImapBody(char* data, std::size_t size, std::size_t cou
         return 0;
     }
     auto bytes = size * count;
-    // libcurl echoes a custom-command response line to both callbacks. Newer
-    // versions then stream FETCH literals through the body callback instead.
-    auto duplicate = response.lastHeaderSize;
-    response.lastHeaderSize = 0;
-    if (duplicate && bytes >= duplicate && response.data.compare(response.lastHeaderStart, duplicate, data, duplicate) == 0) {
-        auto received = receiveImapResponse(data + duplicate, 1, bytes - duplicate, context);
-        return received == bytes - duplicate ? bytes : 0;
+    if (!bytes) return 0;
+    // libcurl echoes a custom-command response line to both callbacks. Older
+    // versions may split the echoed line across body chunks; newer versions
+    // stream FETCH literals directly to the body callback instead.
+    std::size_t skip = 0;
+    if (response.echoMatched < response.echoSize) {
+        auto remaining = response.echoSize - response.echoMatched;
+        auto compare = std::min(remaining, bytes);
+        if (response.data.compare(response.echoStart + response.echoMatched, compare, data, compare) == 0) {
+            response.echoMatched += compare;
+            skip = compare;
+        } else {
+            response.echoSize = response.echoMatched = 0;
+        }
+        if (response.echoMatched == response.echoSize) response.echoSize = response.echoMatched = 0;
     }
-    return receiveImapResponse(data, size, count, context);
+    if (bytes == skip) return bytes;
+    auto received = receiveImapResponse(data + skip, 1, bytes - skip, context);
+    return received == bytes - skip ? bytes : 0;
 }
 inline void validateImapResponse(const std::string& raw, const std::string& password, std::size_t maxBytes) {
     static const std::regex failure(R"(^[^*+ \t]+ (?:NO|BAD)(?: |$))", std::regex::icase);
