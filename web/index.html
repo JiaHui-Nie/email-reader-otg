@@ -98,6 +98,11 @@
     .list-title { flex: 0 0 auto; font-size: 13px; padding: 15px 18px; font-weight: 600; color: #718096; border-bottom: 1px solid #e9edf3; overflow-wrap: anywhere; }
     .list-search { flex: 0 0 auto; padding: 10px 14px; border-bottom: 1px solid #e9edf3; }
     #list { flex: 1; min-height: 0; overflow-y: auto; }
+    .list-footer { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 9px 14px; border-top: 1px solid #e9edf3; background: #fbfcfe; font-size: 12px; color: #718096; }
+    .list-footer span { min-width: 0; overflow-wrap: anywhere; }
+    .list-footer button { flex: 0 0 auto; border: 1px solid #cfdff4; background: #eef4fc; color: #1f5da1; border-radius: 6px; padding: 5px 12px; font-size: 12px; }
+    .list-footer button:hover:not(:disabled) { background: #e3eefb; }
+    .list-footer button:disabled { opacity: .6; }
     .mail { background: transparent; border: 0; border-bottom: 1px solid #e9edf3; padding: 16px 18px; text-align: left; width: 100%; display: block; color: inherit; }
     .mail:hover { background: #f0f5fc; }
     .mail.selected { background: #e9f1fc; box-shadow: inset 3px 0 #2469b4; }
@@ -236,6 +241,7 @@
         <div class="list-title" id="count">收件箱</div>
         <div class="list-search"><div class="search-box"><input id="searchInput" type="search" data-i18n-placeholder="searchPlaceholder" placeholder="搜索主题、发件人、正文…" aria-label="搜索邮件"><button id="searchClear" type="button" data-i18n-title="searchClear" title="清除搜索" hidden>&times;</button></div></div>
         <div id="list"><div class="empty" data-i18n="loading">正在加载…</div></div>
+        <div class="list-footer" id="listFooter" hidden><span id="listLoaded"></span><button id="loadMore" type="button"></button></div>
       </aside>
       <section id="reader" aria-live="polite"><div class="empty" data-i18n-html="readerEmptyHtml">选择一封邮件，即可查看正文。<br>邮件内容仅供阅读。</div></section>
     </main>
@@ -279,6 +285,8 @@
 'use strict';
 const $ = id => document.getElementById(id);
 let selected = '', selectionVersion = 0, listSignature = '', polling = false, state = null;
+let loadingMore = false, stateKey = '', renderedListKey = '';
+const PAGE_SIZE = 50, MAX_POLL_WINDOW = 500;
 let lastMessage = null, activeFolder = 'INBOX', folderList = [];
 let folderDelimiter = '/', closedFolders = new Set(), folderAccount = null;
 let searchQuery = '', searchTimer = null, findMarks = [], findIndex = -1;
@@ -496,6 +504,7 @@ function rerenderUI() {
   updateAccount();
   renderStatus();
   renderList(state ? state.messages : []);
+  renderListFooter();
   if (lastMessage) showMessage(lastMessage);
   if (!$('settingsModal').hidden) renderSettings();
 }
@@ -579,7 +588,7 @@ function avatarLabel(acc) {
 }
 function accounts() {
   if (state && Array.isArray(state.accounts) && state.accounts.length) return state.accounts;
-  return state && state.configured ? [{section: 'imap', account: state.account, mailbox: state.mailbox, refresh_interval: state.refresh_interval, max_messages: state.max_messages}] : [];
+  return state && state.configured ? [{section: 'imap', account: state.account, mailbox: state.mailbox, refresh_interval: state.refresh_interval}] : [];
 }
 let activeSection = null, accountMenuOpen = false, accountBoxSignature = '';
 function activeAccount() {
@@ -894,7 +903,7 @@ function defaultHttpSettings() {
 }
 function defaultAccountDraft(section, name) {
   return {section, name: name || '', account: '', password_set: false, server: '', port: 993,
-    security: 'ssl', proxy: '', mailbox: 'INBOX', refresh_interval: 30, max_messages: 50,
+    security: 'ssl', proxy: '', mailbox: 'INBOX', refresh_interval: 30,
     max_message_mb: 20, max_attachment_mb: 50, timeout: 30,
     load_remote_images: false, high_fidelity: false, idle: false};
 }
@@ -922,7 +931,6 @@ function captureAccountDraft() {
   acc.proxy = $('cfgProxy').value.trim();
   acc.mailbox = $('cfgMailbox').value.trim();
   acc.refresh_interval = $('cfgInterval').value.trim();
-  acc.max_messages = $('cfgMaxMessages').value.trim();
   acc.max_message_mb = $('cfgMaxMb').value.trim();
   acc.max_attachment_mb = $('cfgMaxAttachmentMb').value.trim();
   acc.timeout = $('cfgTimeout').value.trim();
@@ -1041,7 +1049,6 @@ function renderSettingsCard() {
   const grid2 = node('div', 'form-grid');
   grid2.append(
     field(t('refreshInterval'), 'cfgInterval', acc.refresh_interval, '30'),
-    field(t('maxMessages'), 'cfgMaxMessages', acc.max_messages, '50'),
     field(t('maxMb'), 'cfgMaxMb', acc.max_message_mb, '20'),
     field(t('maxAttachmentMb'), 'cfgMaxAttachmentMb', acc.max_attachment_mb, '50'),
     field(t('timeout'), 'cfgTimeout', acc.timeout, '30'),
@@ -1087,7 +1094,6 @@ function settingsPayload() {
       proxy: String(acc.proxy ?? '').trim(),
       mailbox: String(acc.mailbox || 'INBOX').trim(),
       refresh_interval: String(acc.refresh_interval ?? '').trim(),
-      max_messages: String(acc.max_messages ?? '').trim(),
       max_message_mb: String(acc.max_message_mb ?? '').trim(),
       max_attachment_mb: String(acc.max_attachment_mb ?? '').trim(),
       timeout: String(acc.timeout ?? '').trim(),
@@ -1181,31 +1187,64 @@ async function saveSettings() {
 function listSignatureFor(messages) {
   return currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
 }
+function mailButton(message) {
+  const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
+  button.type = 'button'; button.dataset.uid = message.uid;
+  button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', formatMailDate(message.date)));
+  button.addEventListener('click', () => openMail(message.uid));
+  button.addEventListener('contextmenu', event => { event.preventDefault(); openMailMenu(event, message, button); });
+  return button;
+}
 function renderList(messages) {
   const signature = listSignatureFor(messages);
   if (signature === listSignature) return;
+  const key = listKey(), list = $('list');
+  // Rebuilding the same folder's list (new mail, renamed subject, read state)
+  // keeps the scroll position; switching folder, account or search starts at the top.
+  const keepScroll = key === renderedListKey && messages.length > 0;
+  const scrollTop = list.scrollTop;
   listSignature = signature;
+  renderedListKey = key;
   closeMailMenu();
-  $('list').replaceChildren();
-  if (!messages.length) { $('list').append(node('div', 'empty', state && state.configured ? (state.refreshing ? t('readingMailbox') : t('noMessages')) : t('fillConfig'))); return; }
-  for (const message of messages) {
-    const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
-    button.type = 'button'; button.dataset.uid = message.uid;
-    button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', formatMailDate(message.date)));
-    button.addEventListener('click', () => openMail(message.uid));
-    button.addEventListener('contextmenu', event => { event.preventDefault(); openMailMenu(event, message, button); });
-    $('list').append(button);
+  list.replaceChildren();
+  if (!messages.length) {
+    list.append(node('div', 'empty', state && state.configured ? (state.refreshing ? t('readingMailbox') : t('noMessages')) : t('fillConfig')));
+    return;
   }
+  for (const message of messages) list.append(mailButton(message));
+  if (keepScroll) list.scrollTop = scrollTop;
+}
+function appendListMessages(added) {
+  if (!added.length) return;
+  const list = $('list');
+  const empty = list.querySelector('.empty');
+  if (empty) empty.remove();
+  for (const message of added) list.append(mailButton(message));
+  if (state) listSignature = listSignatureFor(state.messages);
+}
+function renderListFooter() {
+  const footer = $('listFooter'), summary = $('listLoaded'), more = $('loadMore');
+  if (!footer || !summary || !more) return;
+  const configured = !!(state && state.configured);
+  const count = state && Array.isArray(state.messages) ? state.messages.length : 0;
+  const total = state && typeof state.total === 'number' ? state.total : 0;
+  const hasMore = !!(state && state.has_more);
+  const show = configured && (hasMore || (count > 0 && count < total));
+  footer.hidden = !show;
+  if (!show) return;
+  summary.textContent = t('loadedSummary', {loaded: count, total});
+  more.hidden = !hasMore;
+  more.disabled = loadingMore;
+  more.textContent = loadingMore ? t('loadingMore') : t('loadMore');
 }
 function updateListTitle(folderOnly) {
   const title = $('count');
   if (!title) return;
   const folder = folderLabel(activeFolder);
   if (folderOnly || !state || !state.configured) { title.textContent = folder; return; }
-  const extra = state.total > state.max_messages ? t('countExtra', {n: state.max_messages}) : '';
   title.textContent = state.query
-    ? t('searchResults', {q: state.query, total: state.total, extra})
-    : t('countTemplate', {folder, total: state.total, extra});
+    ? t('searchResults', {q: state.query, total: state.total})
+    : t('countTemplate', {folder, total: state.total});
 }
 function refreshStatusText() {
   if (!state || !state.configured) return t('waitingFirst');
@@ -1250,18 +1289,66 @@ function listKey() {
   const acc = activeAccount();
   return (acc ? acc.section : '') + '|' + activeFolder + '|' + searchQuery;
 }
+function messagesQuery(beforeUid, limit) {
+  let query = sectionQuery();
+  const extra = [];
+  if (limit) extra.push('limit=' + encodeURIComponent(limit));
+  if (beforeUid) extra.push('before_uid=' + encodeURIComponent(beforeUid));
+  if (!extra.length) return query;
+  return (query ? query + '&' : '?') + extra.join('&');
+}
+function pollWindowLimit(loaded) {
+  return Math.max(PAGE_SIZE, Math.min(MAX_POLL_WINDOW, loaded || 0));
+}
+function mergeMessageWindow(incoming, previous) {
+  const merged = incoming.slice();
+  const known = new Set(merged.map(item => String(item.uid)));
+  for (const item of previous) if (!known.has(String(item.uid))) merged.push(item);
+  return merged;
+}
 async function poll() {
   if (polling || needsLogin) return;
   polling = true;
   const key = listKey();
   try {
-    const data = await api('/api/messages' + sectionQuery());
+    const sameView = key === stateKey && state && Array.isArray(state.messages);
+    const loaded = sameView ? state.messages.length : 0;
+    const data = await api('/api/messages' + messagesQuery('', pollWindowLimit(loaded)));
     if (key !== listKey()) return;
-    state = data;
+    const incoming = Array.isArray(data.messages) ? data.messages : [];
+    const messages = sameView ? mergeMessageWindow(incoming, state.messages) : incoming;
+    state = {...data, messages, has_more: messages.length < data.total};
+    stateKey = key;
     renderStatus();
     renderList(state.messages);
+    renderListFooter();
   } catch (error) { notice(t('noticeService') + ' ' + error.message); }
   finally { polling = false; if (key !== listKey()) poll(); }
+}
+async function loadMoreMessages() {
+  if (loadingMore || !state || !state.configured || !state.has_more) return;
+  if (!Array.isArray(state.messages) || !state.messages.length) return;
+  const key = listKey();
+  if (stateKey !== key) return;
+  const before = state.messages[state.messages.length - 1].uid;
+  loadingMore = true;
+  renderListFooter();
+  try {
+    const data = await api('/api/messages' + messagesQuery(before, PAGE_SIZE));
+    if (key !== listKey() || stateKey !== key || !state) return;
+    const known = new Set(state.messages.map(item => String(item.uid)));
+    const added = (Array.isArray(data.messages) ? data.messages : []).filter(item => !known.has(String(item.uid)));
+    const merged = state.messages.concat(added);
+    state = {...state, total: data.total, last_success: data.last_success, error: data.error,
+      has_more: merged.length < data.total, messages: merged};
+    appendListMessages(added);
+    updateListTitle();
+  } catch (error) {
+    notice(t('noticeLoadMoreError', {error: error.message}));
+  } finally {
+    loadingMore = false;
+    renderListFooter();
+  }
 }
 function linkHref(value) {
   value = (value || '').trim();
@@ -1953,6 +2040,7 @@ $('mailDownload').addEventListener('click', () => {
   closeMailMenu();
   if (target) downloadRawMail(target.uid, target.section, target.mailbox);
 });
+$('loadMore').addEventListener('click', () => { loadMoreMessages(); });
 $('cfgLanguage').addEventListener('change', async event => {
   languagePref = event.target.value;
   try { localStorage.setItem(LANG_KEY, languagePref); } catch (_) {}

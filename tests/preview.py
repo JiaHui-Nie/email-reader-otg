@@ -25,7 +25,7 @@ def default_settings(port):
         'accounts': [{
             'section': 'imap', 'name': '', 'account': 'demo@example.test', 'password_set': True,
             'mailbox': 'INBOX', 'server': 'imap.example.test', 'port': 993, 'security': 'ssl',
-            'proxy': '', 'refresh_interval': 30, 'max_messages': 20, 'max_message_mb': 5,
+            'proxy': '', 'refresh_interval': 30, 'max_message_mb': 5,
             'max_attachment_mb': 10, 'timeout': 20, 'load_remote_images': False, 'idle': False,
             'high_fidelity': False, 'ready': True
         }]
@@ -86,8 +86,6 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             for item in payload.get('accounts') or []:
                 if not re.fullmatch(r'imap(?:[._-][A-Za-z0-9._-]+)?', str(item.get('section', '')), re.I):
                     raise ValueError('section')
-                if int(str(item.get('max_messages', '')).strip()) < 1:
-                    raise ValueError('max_messages')
                 section = item['section']
                 base = copy.deepcopy(old_accounts.get(section.lower(), {}))
                 base.update({
@@ -100,7 +98,6 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                     'proxy': str(item.get('proxy', '')).strip(),
                     'mailbox': str(item.get('mailbox', 'INBOX')).strip() or 'INBOX',
                     'refresh_interval': int(str(item.get('refresh_interval', '')).strip()),
-                    'max_messages': int(str(item.get('max_messages', '')).strip()),
                     'max_message_mb': int(str(item.get('max_message_mb', '')).strip()),
                     'max_attachment_mb': int(str(item.get('max_attachment_mb', '')).strip()),
                     'timeout': int(str(item.get('timeout', '')).strip()),
@@ -113,10 +110,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                 accounts.append(base)
         except (TypeError, ValueError, AttributeError, KeyError) as error:
             message = str(error)
-            if message in ('port', 'section', 'max_messages'):
+            if message in ('port', 'section'):
                 message = {'port': 'port must be between 1 and 65535',
-                           'section': 'Invalid account section',
-                           'max_messages': 'max_messages must be a positive integer'}[message]
+                           'section': 'Invalid account section'}[message]
             else:
                 message = 'Invalid settings value: ' + message
             self.send_json(400, {'error': message})
@@ -131,6 +127,63 @@ class PreviewHandler(SimpleHTTPRequestHandler):
         settings['accounts'] = accounts
         self.server.settings = settings
         self.send_json(200, {'ok': True, 'listen_changed': changed, 'port': port, 'settings': settings})
+
+
+    def messages_payload(self, params):
+        server = self.server
+        limit_text = (params.get('limit') or [''])[0]
+        try:
+            limit = int(limit_text) if limit_text else 50
+        except ValueError:
+            self.send_json(400, {'error': 'Invalid page limit'})
+            return None
+        if limit < 1 or limit > 500:
+            self.send_json(400, {'error': 'Invalid page limit'})
+            return None
+        before_text = (params.get('before_uid') or [''])[0]
+        before = None
+        if before_text:
+            if not before_text.isdigit():
+                self.send_json(400, {'error': 'Invalid before_uid'})
+                return None
+            before = int(before_text)
+        query = (params.get('q') or [''])[0]
+        mailbox = (params.get('mailbox') or ['INBOX'])[0]
+        seen = server.seen_state
+        if server.paged_mode:
+            # 120 messages (uids 320..201, newest first); uid 320..201 have known subjects for search.
+            uids = list(range(320, 200, -1))
+            if query:
+                uids = [uid for uid in uids if query.lower() in ('批量邮件 %d' % uid).lower()]
+            def make(uid):
+                return {'uid': str(uid), 'subject': '批量邮件 %d' % uid,
+                        'from': 'Bulk %d <bulk%d@example.test>' % (uid, uid), 'sender': '',
+                        'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 11:00:00 +0800',
+                        'seen': seen.get(str(uid), uid % 2 == 0), 'size': 1000 + uid}
+        else:
+            uids = [101, 102]
+            def make(uid):
+                if uid == 101:
+                    return {'uid': '101', 'subject': '可下载的测试邮件', 'from': 'Sender <sender@example.test>',
+                            'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
+                            'seen': seen.get('101', True), 'size': 1234}
+                return {'uid': '102', 'subject': '第二封邮件', 'from': 'Other <other@example.test>',
+                        'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 11:00:00 +0800',
+                        'seen': seen.get('102', False), 'size': 567}
+        if before is not None:
+            if server.fail_more:
+                self.send_json(502, {'error': 'Simulated page load failure'})
+                return None
+            older = [uid for uid in uids if uid < before]
+        else:
+            older = uids
+        page = older[:limit]
+        return {'configured': True, 'total': len(uids), 'has_more': len(older) > len(page),
+                'messages': [make(uid) for uid in page], 'account': 'demo@example.test',
+                'section': 'imap', 'mailbox': mailbox, 'query': query,
+                'refresh_interval': 30, 'refreshing': False, 'error': '',
+                'accounts': server.settings['accounts'],
+                'last_success': '2026-12-26 10:00:00'}
 
     def do_GET(self):
         path = self.path.split('?', 1)[0]
@@ -181,23 +234,21 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                                  'text': '正文内容', 'html': '', 'images': [], 'attachments': [],
                                  'load_remote_images': False, 'high_fidelity': False})
             return
-        if path in ('/api/messages', '/test-requests', '/api/folders'):
-            if path == '/api/folders':
-                data = self.server.folders
-            elif path == '/test-requests':
-                data = self.server.forbidden
-            else:
-                seen = self.server.seen_state
-                data = {'configured': True, 'total': 3, 'max_messages': 20,
-                        'messages': [
-                            {'uid': '101', 'subject': '可下载的测试邮件', 'from': 'Sender <sender@example.test>',
-                             'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
-                             'seen': seen.get('101', True), 'size': 1234},
-                            {'uid': '102', 'subject': '第二封邮件', 'from': 'Other <other@example.test>',
-                             'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 11:00:00 +0800',
-                             'seen': seen.get('102', False), 'size': 567}
-                        ],
-                        'account': 'demo@example.test', 'mailbox': 'INBOX', 'last_success': '2026-12-26 10:00:00'}
+        if path == '/test-messages':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if 'mode' in query:
+                self.server.paged_mode = query['mode'][0] == 'paged'
+            if 'fail_more' in query:
+                self.server.fail_more = query['fail_more'][0] == '1'
+            self.send_json(200, {'paged': self.server.paged_mode, 'fail_more': self.server.fail_more})
+            return
+        if path == '/api/messages':
+            payload = self.messages_payload(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
+            if payload is not None:
+                self.send_json(200, payload)
+            return
+        if path in ('/test-requests', '/api/folders'):
+            data = self.server.folders if path == '/api/folders' else self.server.forbidden
             body = json.dumps(data).encode('utf-8')
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -274,6 +325,8 @@ def main():
         server.seen_requests = []
         server.seen_state = {'101': True, '102': False}
         server.seen_fail = False
+        server.paged_mode = False
+        server.fail_more = False
         server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
         server.folders = {

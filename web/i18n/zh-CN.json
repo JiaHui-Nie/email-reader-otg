@@ -32,8 +32,7 @@
   "switchAccount": "切换账户",
   "lastSuccess": "上次成功 {time}",
   "waitingFirst": "等待首次读取",
-  "countTemplate": "{folder} · {total} 封{extra}",
-  "countExtra": "（显示最新 {n} 封）",
+  "countTemplate": "{folder} · {total} 封",
   "noticeUnconfigured": "请在「设置」中填写邮箱服务器、账号和密码，保存后立即生效。密码填写邮箱提供的 IMAP 授权码或应用专用密码。",
   "noticeApplying": "正在应用新的网络设置…",
   "noticeRebindFailed": "服务未能在新的端口或监听地址上响应，请检查端口与监听地址。",
@@ -105,7 +104,6 @@
   "mailbox": "默认文件夹",
   "mailboxPlaceholder": "INBOX",
   "refreshInterval": "最小刷新间隔（秒）",
-  "maxMessages": "显示最新邮件数",
   "maxMb": "单封正文大小上限（MB）",
   "timeout": "请求超时（秒）",
   "remoteImages": "HTML 模式加载外链图片",
@@ -115,7 +113,7 @@
   "idleYes": "是（需服务器支持）",
   "searchPlaceholder": "搜索主题、发件人、正文…",
   "searchClear": "清除搜索",
-  "searchResults": "搜索「{q}」· {total} 封{extra}",
+  "searchResults": "搜索「{q}」· {total} 封",
   "findInMessage": "正文内查找",
   "findPrev": "上一个",
   "findNext": "下一个",
@@ -129,5 +127,9 @@
   "loginPassword": "访问密码",
   "loginButton": "进入",
   "loginInvalid": "密码不正确，请重试",
-  "loginLocked": "尝试次数过多，请稍后再试"
+  "loginLocked": "尝试次数过多，请稍后再试",
+  "loadMore": "加载更多",
+  "loadingMore": "正在加载…",
+  "loadedSummary": "已加载 {loaded} / 共 {total} 封",
+  "noticeLoadMoreError": "加载更多失败：{error}"
 }
