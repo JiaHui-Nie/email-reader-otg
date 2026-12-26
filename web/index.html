@@ -112,8 +112,6 @@
     .tools button { background: #f3f6fa; color: #436284; border: 1px solid #dfe6ef; border-radius: 5px; padding: 5px 10px; font-size: 12px; }
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
     .tools button.remote-load { background: #fff4dd; color: #8a5a12; border-color: #efcf96; font-weight: 600; }
-    .tools .hint { color: #8996a8; font-size: 12px; }
-    .tools .fidelity-badge { background: #e9f6ee; color: #1f7a48; border: 1px solid #b9e2c9; border-radius: 5px; padding: 3px 8px; }
     .login-gate { position: fixed; inset: 0; z-index: 100; background: #f3f6fa; display: flex; align-items: center; justify-content: center; }
     .login-gate[hidden] { display: none; }
     .login-card { width: 320px; background: #fff; border: 1px solid #e2e7ef; border-radius: 10px; padding: 24px; box-shadow: 0 10px 30px rgba(30, 50, 80, .12); display: flex; flex-direction: column; gap: 12px; }
@@ -1663,8 +1661,7 @@ function showMessage(message, mode) {
     }
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, remoteButton, node('span', 'hint', t(allowRemote ? 'readerHint' : 'readerHintNoRemote')));
-  if (highFidelity) tools.append(node('span', 'hint fidelity-badge', t('highFidelityBadge')));
+  tools.append(plain, html, remoteButton);
   $('reader').append(heading, metadata, tools, findBar, content);
   if (message.attachments && message.attachments.length) {
     const box = node('div', ''); box.id = 'attachments';

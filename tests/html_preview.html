@@ -137,6 +137,12 @@ appFrame.addEventListener('load', async () => {
     check(plainLink && plainLink.getAttribute('href') === 'https://example.test/guide'
       && plainLink.getAttribute('target') === '_blank' && plainLink.getAttribute('rel') === 'noopener noreferrer',
       '纯文本正文中的网址自动转成安全链接');
+    const simpleTools = app.document.querySelector('#reader .tools');
+    const visibleToolButtons = Array.from(simpleTools ? simpleTools.children : []).filter(el => !el.hidden);
+    check(simpleTools && !simpleTools.querySelector('.hint, .fidelity-badge')
+      && Array.from(simpleTools.children).every(el => el.tagName === 'BUTTON')
+      && visibleToolButtons.length === 1 && visibleToolButtons[0].textContent === app.t('plainText'),
+      '详情工具栏只保留功能性按钮，不显示只读/高保真小字说明');
     const fidelitySource = `<!doctype html><html xmlns:v="urn:schemas-microsoft-com:vml" xmlns:o="urn:schemas-microsoft-com:office:office"><head>
       <link rel="stylesheet" href="https://cdn.invalid/theme.css" media="screen">
       <link rel="preload" href="https://cdn.invalid/preload.css">
