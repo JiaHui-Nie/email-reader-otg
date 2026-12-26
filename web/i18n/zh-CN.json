@@ -140,5 +140,9 @@
   "notifyOff": "关闭（默认）",
   "notifyOn": "开启",
   "notifyDenied": "未获得浏览器通知权限，已保持关闭",
-  "notifyUnsupported": "当前浏览器或访问方式不支持桌面通知（需通过 localhost、127.0.0.1 或 HTTPS 访问）"
+  "notifyUnsupported": "当前浏览器或访问方式不支持桌面通知（需通过 localhost、127.0.0.1 或 HTTPS 访问）",
+  "protocol": "协议",
+  "pop3Server": "POP3 服务器",
+  "pop3Note": "POP3 仅能读取收件箱，不支持文件夹、邮件搜索、已读状态回写和实时推送；新邮件通过定时刷新获取。",
+  "searchUnsupported": "POP3 账户不支持搜索"
 }

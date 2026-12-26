@@ -3,9 +3,12 @@
 #include "common.hpp"
 
 namespace mailapp {
-// One IMAP account. [imap] is the default account; [imap.<name>] adds a named one.
+// One mail account. [imap] is the default account; [imap.<name>] adds a named
+// one. [pop3] / [pop3.<name>] sections are POP3 accounts; the explicit
+// `protocol` key (imap or pop3) overrides the section prefix.
 struct Config {
     std::string section = "imap", name;
+    std::string protocol = "imap";
     std::string server, username, password, proxy;
     std::string security = "ssl", mailbox = "INBOX";
     int imapPort = 993, refreshSeconds = 30;
@@ -62,16 +65,20 @@ struct SectionValues {
 };
 
 inline std::string displayNameForSection(const std::string& section) {
-    if (lower(section) == "imap") return "";
+    auto low = lower(section);
+    if (low == "imap" || low == "pop3") return "";
     auto name = section;
-    if (name.size() > 4 && lower(name.substr(0, 4)) == "imap" &&
+    auto prefix = lower(name.substr(0, std::min<std::size_t>(4, name.size())));
+    if (name.size() > 4 && (prefix == "imap" || prefix == "pop3") &&
         (name[4] == '.' || name[4] == '_' || name[4] == '-')) name = name.substr(5);
     return name.empty() ? section : name;
 }
 
+// Account sections are [imap], [imap.<name>], [pop3] and [pop3.<name>].
 inline bool accountSectionName(const std::string& lowerName) {
-    if (lowerName == "imap") return true;
-    if (lowerName.size() < 6 || lowerName.compare(0, 4, "imap") != 0) return false;
+    if (lowerName == "imap" || lowerName == "pop3") return true;
+    if (lowerName.size() < 6) return false;
+    if (lowerName.compare(0, 4, "imap") != 0 && lowerName.compare(0, 4, "pop3") != 0) return false;
     char separator = lowerName[4];
     if (separator != '.' && separator != '_' && separator != '-') return false;
     for (std::size_t i = 5; i < lowerName.size(); ++i) {
@@ -79,6 +86,11 @@ inline bool accountSectionName(const std::string& lowerName) {
         if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
     }
     return true;
+}
+
+// Protocol implied by the section name when no explicit `protocol` key is set.
+inline std::string protocolForSection(const std::string& section) {
+    return lower(section).compare(0, 4, "pop3") == 0 ? "pop3" : "imap";
 }
 
 inline std::string defaultConfigText() {
@@ -101,18 +113,22 @@ bind = 0.0.0.0
 open_browser = true
 
 [imap]
-; Hostname only, for example imap.qq.com or imap.163.com
+; Protocol for this account: imap or pop3. Sections named [pop3] / [pop3.Name]
+; default to pop3 when this key is omitted.
+protocol = imap
+; Hostname only, for example imap.qq.com or imap.163.com (POP3: pop3.qq.com)
 server = 
+; IMAP: 993 with ssl, 143 with starttls. POP3: 995 with ssl, 110 with starttls.
 port = 993
 username = 
-; Use the IMAP authorization/app password supplied by your mailbox provider.
+; Use the IMAP/POP3 authorization/app password supplied by your mailbox provider.
 password = 
-; ssl = implicit TLS (usually 993); starttls = required STARTTLS (usually 143).
+; ssl = implicit TLS (IMAP 993, POP3 995); starttls = required STARTTLS (IMAP 143, POP3 110); none = plain.
 security = ssl
 ; Optional proxy: empty uses http_proxy/https_proxy/ALL_PROXY environment variables;
 ; set a URL such as http://127.0.0.1:7890, or `none` to disable proxying. Local addresses bypass the proxy.
 proxy = 
-; Mailbox folder to read first, usually INBOX; non-ASCII names use the IMAP folder name.
+; Mailbox folder to read first, usually INBOX; non-ASCII names use the IMAP folder name. Ignored by POP3.
 mailbox = INBOX
 ; Minimum refresh interval in seconds (1-86400).
 refresh_interval = 30
@@ -124,16 +140,24 @@ timeout = 30
 load_remote_images = false
 ; High-fidelity HTML mode (default false): keep external CSS, web fonts, inline SVG and Outlook VML/comments.
 high_fidelity = false
-; Real-time new-mail push via IMAP IDLE (default false; needs server IDLE support, falls back to polling).
+; Real-time new-mail push via IMAP IDLE (default false; needs server IDLE support, falls back to polling). Ignored by POP3.
 idle = false
 
 ; Additional accounts use named sections such as [imap.Work], with the same keys
 ; as [imap]. A section name is shown in the sidebar account switcher and settings.
+; Set protocol = pop3 (or name the section [pop3.Work]) for a POP3 account.
 ; [imap.Work]
 ; server = imap.example.com
 ; port = 993
 ; username = work@example.com
 ; password = your_imap_app_password
+; security = ssl
+; [pop3.Personal]
+; protocol = pop3
+; server = pop3.example.com
+; port = 995
+; username = personal@example.com
+; password = your_pop3_app_password
 ; security = ssl
 )CONFIG";
 }
@@ -153,7 +177,7 @@ inline const std::vector<std::string>& httpConfigKeys() {
 
 inline const std::vector<std::string>& accountConfigKeys() {
     static const std::vector<std::string> keys = {
-        "server", "port", "username", "password", "security", "proxy", "mailbox",
+        "protocol", "server", "port", "username", "password", "security", "proxy", "mailbox",
         "refresh_interval", "max_message_mb", "max_attachment_mb", "timeout",
         "load_remote_images", "high_fidelity", "idle"
     };
@@ -365,7 +389,12 @@ inline ConfigParseResult parseConfigDetailed(std::string text, bool strict) {
             const auto* rawSecurity = valueOf(key, "security");
             if (rawSecurity) c.security = fallbackString(key, "security", *rawSecurity, "ssl", "security must be ssl, starttls, or none");
         }
-        int defaultPort = c.security == "ssl" ? 993 : 143;
+        auto sectionProtocol = protocolForSection(c.section);
+        auto rawProtocol = trim(readString(key, "protocol", ""));
+        c.protocol = lower(rawProtocol.empty() ? sectionProtocol : rawProtocol);
+        if (c.protocol != "imap" && c.protocol != "pop3")
+            c.protocol = fallbackString(key, "protocol", rawProtocol, sectionProtocol, "protocol must be imap or pop3");
+        int defaultPort = c.protocol == "pop3" ? (c.security == "ssl" ? 995 : 110) : (c.security == "ssl" ? 993 : 143);
         c.imapPort = readNumber(key, c.section, "port", defaultPort, 1, 65535);
         c.refreshSeconds = readNumber(key, c.section, "refresh_interval", 30, 1, 86400);
         c.maxMessageMb = readNumber(key, c.section, "max_message_mb", 20, 1, 100);
@@ -381,6 +410,8 @@ inline ConfigParseResult parseConfigDetailed(std::string text, bool strict) {
             c.proxy = fallbackString(key, "proxy", c.proxy, "", "invalid " + c.section + ".proxy");
         c.loadRemoteImages = readBool(key, "load_remote_images", false);
         c.idle = readBool(key, "idle", false);
+        // POP3 has no push/poll flag of its own: new mail is fetched on the refresh interval.
+        if (c.protocol == "pop3") c.idle = false;
         c.highFidelity = readBool(key, "high_fidelity", false);
         app.accounts.push_back(std::move(c));
     }
@@ -417,19 +448,24 @@ inline std::string renderConfigText(const AppConfig& app) {
            "; Open the default browser automatically on startup.\n"
            "open_browser = " << flag(app.openBrowser) << "\n";
     for (const auto& c : app.accounts) {
+        bool pop3 = c.protocol == "pop3";
         out << "\n[" << c.section << "]\n"
-               "; Hostname only, for example imap.qq.com or imap.163.com\n"
+               "; Protocol for this account: imap or pop3. Sections named [pop3] / [pop3.Name]\n"
+               "; default to pop3 when this key is omitted.\n"
+               "protocol = " << c.protocol << "\n"
+               "; Hostname only, for example imap.qq.com or imap.163.com (POP3: pop3.qq.com)\n"
                "server = " << c.server << "\n"
+               "; IMAP: 993 with ssl, 143 with starttls. POP3: 995 with ssl, 110 with starttls.\n"
                "port = " << c.imapPort << "\n"
                "username = " << c.username << "\n"
-               "; Use the IMAP authorization/app password supplied by your mailbox provider.\n"
+               "; Use the IMAP/POP3 authorization/app password supplied by your mailbox provider.\n"
                "password = " << c.password << "\n"
-               "; ssl = implicit TLS (usually 993); starttls = required STARTTLS (usually 143).\n"
+               "; ssl = implicit TLS (IMAP 993, POP3 995); starttls = required STARTTLS (IMAP 143, POP3 110); none = plain.\n"
                "security = " << c.security << "\n"
                "; Optional proxy: empty uses http_proxy/https_proxy/ALL_PROXY environment variables;\n"
                "; set a URL such as http://127.0.0.1:7890, or `none` to disable proxying. Local addresses bypass the proxy.\n"
                "proxy = " << c.proxy << "\n"
-               "; Mailbox folder to read first, usually INBOX; non-ASCII names use the IMAP folder name.\n"
+               "; Mailbox folder to read first, usually INBOX; non-ASCII names use the IMAP folder name. Ignored by POP3.\n"
                "mailbox = " << c.mailbox << "\n"
                "; Minimum refresh interval in seconds (1-86400).\n"
                "refresh_interval = " << c.refreshSeconds << "\n"
@@ -441,8 +477,8 @@ inline std::string renderConfigText(const AppConfig& app) {
                "load_remote_images = " << flag(c.loadRemoteImages) << "\n"
                "; High-fidelity HTML mode (default false): keep external CSS, web fonts, inline SVG and Outlook VML/comments.\n"
                "high_fidelity = " << flag(c.highFidelity) << "\n"
-               "; Real-time new-mail push via IMAP IDLE (default false; needs server IDLE support, falls back to polling).\n"
-               "idle = " << flag(c.idle) << "\n";
+               "; Real-time new-mail push via IMAP IDLE (default false; needs server IDLE support, falls back to polling). Ignored by POP3.\n"
+               "idle = " << flag(pop3 ? false : c.idle) << "\n";
     }
     return out.str();
 }
@@ -485,15 +521,17 @@ struct ConfigUpdate {
 // ordering and unrelated sections intact. Missing keys are appended to their
 // section and missing sections are added at the end of the file.
 inline std::string patchConfigText(const std::string& original, const std::vector<ConfigUpdate>& updates) {
-    auto newline = original.find("\r\n") != std::string::npos ? std::string("\r\n") : std::string("\n");
+    // A UTF-8 BOM would hide the first section header from the line scanner.
+    std::string source = starts(original, "\xEF\xBB\xBF") ? original.substr(3) : original;
+    auto newline = source.find("\r\n") != std::string::npos ? std::string("\r\n") : std::string("\n");
     std::vector<std::string> lines;
-    for (std::size_t start = 0; start < original.size();) {
-        auto end = original.find('\n', start);
+    for (std::size_t start = 0; start < source.size();) {
+        auto end = source.find('\n', start);
         if (end == std::string::npos) {
-            lines.push_back(original.substr(start));
+            lines.push_back(source.substr(start));
             break;
         }
-        auto line = original.substr(start, end - start);
+        auto line = source.substr(start, end - start);
         if (!line.empty() && line.back() == '\r') line.pop_back();
         lines.push_back(std::move(line));
         start = end + 1;

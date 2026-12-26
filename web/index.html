@@ -579,18 +579,15 @@ async function pollNotifications() {
       for (const acc of list) {
         if (!acc || !acc.section || acc.error) continue;
         const messages = Array.isArray(acc.messages) ? acc.messages : [];
-        const numbers = messages.map(message => Number(message.uid)).filter(uid => Number.isFinite(uid) && uid > 0);
-        const newest = numbers.length ? Math.max(...numbers) : 0;
-        const previous = notifyKnown.get(acc.section);
-        // The first response for an account only records its newest UID as the
-        // baseline, so mail that existed before enabling never triggers a notice.
-        if (previous === undefined) { notifyKnown.set(acc.section, newest); continue; }
-        if (newest <= previous) {
-          if (newest < previous) notifyKnown.set(acc.section, newest);
-          continue;
-        }
-        const fresh = messages.filter(message => Number(message.uid) > previous).slice(0, 5);
-        notifyKnown.set(acc.section, newest);
+        const known = notifyKnown.get(acc.section);
+        // The first response for an account only records the current message ids
+        // as the baseline, so mail that existed before enabling never triggers a
+        // notice. Later messages whose id was not seen before are new; comparing
+        // full ids rather than order also works for POP3, whose UIDL hashes are
+        // stable but not ordered by arrival.
+        if (known === undefined) { notifyKnown.set(acc.section, new Set(messages.map(message => String(message.uid)))); continue; }
+        const fresh = messages.filter(message => !known.has(String(message.uid))).slice(0, 5);
+        notifyKnown.set(acc.section, new Set(messages.map(message => String(message.uid))));
         for (const message of fresh.slice().reverse()) showMailNotification(acc, message, multi);
       }
     } catch (_) {
@@ -832,14 +829,14 @@ function navRow(iconName, label, title, options = {}) {
   return button;
 }
 
-/* 账户命名：非默认 section 取 section 名，默认 imap 才取邮箱域名 */
+/* 账户命名：非默认 section 取 section 名，默认 imap/pop3 才取邮箱域名 */
 function sectionName(acc) {
-  if (!acc || !acc.section || acc.section === 'imap') return t('defaultAccount');
-  return acc.section.replace(/^imap[._-]/i, '') || acc.section;
+  if (!acc || !acc.section || acc.section === 'imap' || acc.section === 'pop3') return t('defaultAccount');
+  return acc.section.replace(/^(?:imap|pop3)[._-]/i, '') || acc.section;
 }
 function avatarLabel(acc) {
   if (!acc) return '?';
-  if (acc.section && acc.section !== 'imap') return sectionName(acc).slice(0, 8) || '?';
+  if (acc.section && acc.section !== 'imap' && acc.section !== 'pop3') return sectionName(acc).slice(0, 8) || '?';
   const domain = (acc.account || '').includes('@') ? acc.account.split('@')[1].split('.')[0].toUpperCase() : '';
   return domain.slice(0, 8) || '?';
 }
@@ -851,6 +848,38 @@ let activeSection = null, accountMenuOpen = false, accountBoxSignature = '';
 function activeAccount() {
   const list = accounts();
   return list.find(a => a.section === activeSection) || list[0] || null;
+}
+/* 后端能力（来自 /api/messages 与 /api/settings）：POP3 无搜索、文件夹、已读与推送 */
+function normalizeCapabilities(acc) {
+  const caps = acc && acc.capabilities ? acc.capabilities : {};
+  const pick = key => caps[key] === undefined ? true : !!caps[key];
+  return {
+    protocol: caps.protocol || (acc && acc.protocol) || 'imap',
+    search: pick('search'), folders: pick('folders'), seen: pick('seen'), push: pick('push')
+  };
+}
+function currentCapabilities() {
+  if (state && state.capabilities) return normalizeCapabilities({protocol: state.protocol, capabilities: state.capabilities});
+  return normalizeCapabilities(activeAccount());
+}
+function syncSearchAvailability() {
+  const input = $('searchInput'), clear = $('searchClear');
+  if (!input) return;
+  if (currentCapabilities().search !== false) {
+    if (input.disabled || input.title) {
+      input.disabled = false;
+      input.placeholder = t('searchPlaceholder');
+      input.title = '';
+      input.setAttribute('aria-label', t('searchPlaceholder'));
+    }
+    return;
+  }
+  if (searchQuery) clearSearch(true);
+  input.disabled = true;
+  input.value = '';
+  input.placeholder = t('searchUnsupported');
+  input.title = t('searchUnsupported');
+  if (clear) clear.hidden = true;
 }
 function renderAccountBox() {
   const list = accounts(), current = activeAccount();
@@ -922,6 +951,7 @@ function closeAccountMenu() {
 }
 function updateAccount() {
   renderAccountBox();
+  syncSearchAvailability();
 }
 let collapsed = false;
 let listScrollTop = 0;
@@ -1161,7 +1191,7 @@ function defaultHttpSettings() {
   return {port: 8080, allow_remote: false, access_password_set: false, bind: '0.0.0.0', open_browser: true, _password: ''};
 }
 function defaultAccountDraft(section, name) {
-  return {section, name: name || '', account: '', password_set: false, server: '', port: 993,
+  return {section, name: name || '', protocol: 'imap', account: '', password_set: false, server: '', port: 993,
     security: 'ssl', proxy: '', mailbox: 'INBOX', refresh_interval: 30,
     max_message_mb: 20, max_attachment_mb: 50, timeout: 30,
     load_remote_images: false, high_fidelity: false, idle: false};
@@ -1183,19 +1213,20 @@ function captureHttpDraft() {
 function captureAccountDraft() {
   const acc = settingsAccounts.find(a => a.section === settingsTab);
   if (!acc || !$('cfgServer')) return;
+  if ($('cfgProtocol')) acc.protocol = $('cfgProtocol').value === 'pop3' ? 'pop3' : 'imap';
   acc.server = $('cfgServer').value.trim();
   acc.port = $('cfgPort').value.trim();
   acc.account = $('cfgUsername').value.trim();
   acc.security = $('cfgSecurity').value || 'ssl';
   acc.proxy = $('cfgProxy').value.trim();
-  acc.mailbox = $('cfgMailbox').value.trim();
+  if ($('cfgMailbox')) acc.mailbox = $('cfgMailbox').value.trim();
   acc.refresh_interval = $('cfgInterval').value.trim();
   acc.max_message_mb = $('cfgMaxMb').value.trim();
   acc.max_attachment_mb = $('cfgMaxAttachmentMb').value.trim();
   acc.timeout = $('cfgTimeout').value.trim();
   acc.load_remote_images = $('cfgRemoteImages').value === 'true';
   acc.high_fidelity = $('cfgHighFidelity').value === 'true';
-  acc.idle = $('cfgIdle').value === 'true';
+  if ($('cfgIdle')) acc.idle = $('cfgIdle').value === 'true';
   acc._password = $('cfgPassword').value;
 }
 function renderHttpSettings() {
@@ -1291,22 +1322,37 @@ function selectField(labelText, id, value, options) {
   wrap.append(select);
   return wrap;
 }
+function defaultPortFor(protocol, security) {
+  const tls = (security || 'ssl') === 'ssl';
+  if (protocol === 'pop3') return tls ? '995' : '110';
+  return tls ? '993' : '143';
+}
 function renderSettingsCard() {
   const card = $('accountCard');
   card.replaceChildren();
   const acc = settingsAccounts.find(a => a.section === settingsTab) || settingsAccounts[0];
-  card.append(node('div', 'card-title', t('cardTitle', {section: acc.section === 'imap' ? '' : acc.section.replace(/^imap[._-]/i, '') || acc.section, tab: sectionName(acc)})));
+  const pop3 = acc.protocol === 'pop3';
+  const protocol = pop3 ? 'pop3' : 'imap';
+  const sectionLabel = /^(?:imap|pop3)$/i.test(acc.section) ? '' : acc.section.replace(/^(?:imap|pop3)[._-]/i, '') || acc.section;
+  card.append(node('div', 'card-title', t('cardTitle', {section: sectionLabel, tab: sectionName(acc)})));
   const grid1 = node('div', 'form-grid');
   grid1.append(
-    field(t('imapServer'), 'cfgServer', acc.server, 'imap.example.com'),
-    field(t('port'), 'cfgPort', acc.port, '993'),
+    selectField(t('protocol'), 'cfgProtocol', protocol, [['imap', 'IMAP'], ['pop3', 'POP3']]),
+    field(pop3 ? t('pop3Server') : t('imapServer'), 'cfgServer', acc.server, pop3 ? 'pop3.example.com' : 'imap.example.com'),
+    field(t('port'), 'cfgPort', acc.port, defaultPortFor(protocol, acc.security)),
     field(t('mailboxAccount'), 'cfgUsername', acc.account, 'name@example.com', true),
     field(t('password'), 'cfgPassword', acc._password || '', t('passwordPlaceholder'), true, 'password'),
     selectField(t('security'), 'cfgSecurity', acc.security || 'ssl', [['ssl', t('ssl')], ['starttls', t('starttls')], ['none', t('none')]]),
-    field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder')),
-    field(t('mailbox'), 'cfgMailbox', acc.mailbox || 'INBOX', t('mailboxPlaceholder'), true)
+    field(t('proxy'), 'cfgProxy', acc.proxy, t('proxyPlaceholder'))
   );
-  card.append(grid1, node('div', 'card-divider'));
+  if (!pop3) grid1.append(field(t('mailbox'), 'cfgMailbox', acc.mailbox || 'INBOX', t('mailboxPlaceholder'), true));
+  card.append(grid1);
+  if (pop3) {
+    const note = node('div', 'modal-note', t('pop3Note'));
+    note.id = 'cfgPop3Note';
+    card.append(note);
+  }
+  card.append(node('div', 'card-divider'));
   const grid2 = node('div', 'form-grid');
   grid2.append(
     field(t('refreshInterval'), 'cfgInterval', acc.refresh_interval, '30'),
@@ -1314,10 +1360,35 @@ function renderSettingsCard() {
     field(t('maxAttachmentMb'), 'cfgMaxAttachmentMb', acc.max_attachment_mb, '50'),
     field(t('timeout'), 'cfgTimeout', acc.timeout, '30'),
     selectField(t('remoteImages'), 'cfgRemoteImages', acc.load_remote_images === true ? 'true' : 'false', [['false', t('remoteImagesNo')], ['true', t('yes')]]),
-    selectField(t('highFidelity'), 'cfgHighFidelity', acc.high_fidelity === true ? 'true' : 'false', [['false', t('highFidelityNo')], ['true', t('highFidelityYes')]]),
-    selectField(t('idle'), 'cfgIdle', acc.idle === true ? 'true' : 'false', [['false', t('idleNo')], ['true', t('idleYes')]])
+    selectField(t('highFidelity'), 'cfgHighFidelity', acc.high_fidelity === true ? 'true' : 'false', [['false', t('highFidelityNo')], ['true', t('highFidelityYes')]])
   );
+  if (!pop3) grid2.append(selectField(t('idle'), 'cfgIdle', acc.idle === true ? 'true' : 'false', [['false', t('idleNo')], ['true', t('idleYes')]]));
   card.append(grid2);
+  const followDefaultPort = (draft, next) => {
+    const known = ['993', '143', '995', '110'];
+    if (!draft.port || known.includes(String(draft.port).trim())) draft.port = defaultPortFor(next, draft.security || 'ssl');
+  };
+  const protoSelect = card.querySelector('#cfgProtocol');
+  if (protoSelect) protoSelect.addEventListener('change', () => {
+    captureHttpDraft();
+    captureAccountDraft();
+    const draft = settingsAccounts.find(item => item.section === settingsTab);
+    if (!draft) return;
+    followDefaultPort(draft, draft.protocol === 'pop3' ? 'pop3' : 'imap');
+    if (draft.protocol === 'pop3') draft.idle = false;
+    showSettingsError('');
+    renderSettings(false);
+  });
+  const securitySelect = card.querySelector('#cfgSecurity');
+  if (securitySelect) securitySelect.addEventListener('change', () => {
+    captureHttpDraft();
+    captureAccountDraft();
+    const draft = settingsAccounts.find(item => item.section === settingsTab);
+    if (!draft) return;
+    followDefaultPort(draft, draft.protocol === 'pop3' ? 'pop3' : 'imap');
+    showSettingsError('');
+    renderSettings(false);
+  });
 }
 function createAccount() {
   const input = $('newSectionName');
@@ -1346,8 +1417,10 @@ function settingsPayload() {
   };
   if (settingsHttp._password) http.access_password = settingsHttp._password;
   const accounts = settingsAccounts.map(acc => {
+    const pop3 = acc.protocol === 'pop3';
     const item = {
       section: acc.section,
+      protocol: pop3 ? 'pop3' : 'imap',
       server: String(acc.server ?? '').trim(),
       port: String(acc.port ?? '').trim(),
       account: String(acc.account ?? '').trim(),
@@ -1360,7 +1433,7 @@ function settingsPayload() {
       timeout: String(acc.timeout ?? '').trim(),
       load_remote_images: acc.load_remote_images === true || acc.load_remote_images === 'true' ? 'true' : 'false',
       high_fidelity: acc.high_fidelity === true || acc.high_fidelity === 'true' ? 'true' : 'false',
-      idle: acc.idle === true || acc.idle === 'true' ? 'true' : 'false'
+      idle: pop3 ? 'false' : (acc.idle === true || acc.idle === 'true' ? 'true' : 'false')
     };
     if (acc._password) item.password = acc._password;
     return item;
@@ -1446,10 +1519,12 @@ async function saveSettings() {
 }
 
 function listSignatureFor(messages) {
-  return currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|' + JSON.stringify(messages);
+  return currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|'
+    + JSON.stringify(currentCapabilities()) + '|' + JSON.stringify(messages);
 }
 function mailButton(message) {
-  const button = node('button', `mail${message.seen ? '' : ' unread'}${selected === message.uid ? ' selected' : ''}`);
+  const unread = currentCapabilities().seen !== false && !message.seen;
+  const button = node('button', `mail${unread ? ' unread' : ''}${selected === message.uid ? ' selected' : ''}`);
   button.type = 'button'; button.dataset.uid = message.uid;
   button.append(node('div', 'sender', message.from || t('unknownSender')), node('div', 'subject', message.subject || t('noSubject')), node('div', 'date', formatMailDate(message.date)));
   button.addEventListener('click', () => openMail(message.uid));
@@ -2247,6 +2322,7 @@ function openMailMenu(event, message, button) {
   const latest = state && Array.isArray(state.messages)
     ? state.messages.find(item => String(item.uid) === String(message.uid)) : null;
   mailMenuTarget = {uid: String(message.uid), seen: !!(latest || message).seen, section: acc && acc.section ? acc.section : '', mailbox: activeFolder || ''};
+  toggle.hidden = currentCapabilities().seen === false;
   toggle.textContent = t(mailMenuTarget.seen ? 'markUnread' : 'markRead');
   toggle.disabled = seenUpdates.has(seenTargetKey(mailMenuTarget));
   item.textContent = t('downloadEml');

@@ -29,10 +29,12 @@ if(EMAIL_BUNDLED_CURL)
     set(USE_LIBIDN2 OFF)
     set(USE_NGHTTP2 OFF)
     # HTTP stays enabled because HTTP proxies require it for CONNECT tunneling.
-    foreach(protocol DICT FILE FTP GOPHER LDAP LDAPS MQTT POP3 RTSP SMB SMTP TELNET TFTP)
+    foreach(protocol DICT FILE FTP GOPHER LDAP LDAPS MQTT RTSP SMB SMTP TELNET TFTP)
       set(CURL_DISABLE_${protocol} ON)
     endforeach()
+    # IMAP and POP3 are the mail backends; HTTP stays enabled for proxy CONNECT tunnels.
     set(CURL_DISABLE_IMAP OFF)
+    set(CURL_DISABLE_POP3 OFF)
     if(WIN32)
       set(CURL_USE_SCHANNEL ON)
       set(CURL_USE_OPENSSL OFF)

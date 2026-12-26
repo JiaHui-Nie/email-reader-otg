@@ -18,12 +18,19 @@ ROOT = Path(__file__).resolve().parents[1]
 PIXEL_GIF = base64.b64decode('R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7')
 
 
+def account_capabilities(protocol):
+    if protocol == 'pop3':
+        return {'protocol': 'pop3', 'search': False, 'folders': False, 'seen': False, 'push': False}
+    return {'protocol': 'imap', 'search': True, 'folders': True, 'seen': True, 'push': True}
+
+
 def default_settings(port):
     return {
         'http': {'port': port, 'allow_remote': False, 'access_password_set': False,
                  'bind': '0.0.0.0', 'open_browser': False},
         'accounts': [{
-            'section': 'imap', 'name': '', 'account': 'demo@example.test', 'password_set': True,
+            'section': 'imap', 'name': '', 'protocol': 'imap', 'capabilities': account_capabilities('imap'),
+            'account': 'demo@example.test', 'password_set': True,
             'mailbox': 'INBOX', 'server': 'imap.example.test', 'port': 993, 'security': 'ssl',
             'proxy': '', 'refresh_interval': 30, 'max_message_mb': 5,
             'max_attachment_mb': 10, 'timeout': 20, 'load_remote_images': False, 'idle': False,
@@ -45,7 +52,8 @@ def default_notify_accounts():
 
 def work_account():
     return {
-        'section': 'imap.Work', 'name': 'Work', 'account': 'work@example.test', 'password_set': True,
+        'section': 'imap.Work', 'name': 'Work', 'protocol': 'imap', 'capabilities': account_capabilities('imap'),
+        'account': 'work@example.test', 'password_set': True,
         'mailbox': 'INBOX', 'server': 'imap.example.test', 'port': 993, 'security': 'ssl',
         'proxy': '', 'refresh_interval': 30, 'max_message_mb': 5, 'max_attachment_mb': 10,
         'timeout': 20, 'load_remote_images': False, 'idle': False, 'high_fidelity': False, 'ready': True
@@ -104,13 +112,18 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             accounts = []
             old_accounts = {entry['section'].lower(): entry for entry in settings['accounts']}
             for item in payload.get('accounts') or []:
-                if not re.fullmatch(r'imap(?:[._-][A-Za-z0-9._-]+)?', str(item.get('section', '')), re.I):
+                if not re.fullmatch(r'(?:imap|pop3)(?:[._-][A-Za-z0-9._-]+)?', str(item.get('section', '')), re.I):
                     raise ValueError('section')
                 section = item['section']
+                protocol = str(item.get('protocol', 'imap')).strip().lower()
+                if protocol not in ('imap', 'pop3'):
+                    raise ValueError('protocol')
                 base = copy.deepcopy(old_accounts.get(section.lower(), {}))
                 base.update({
                     'section': section,
-                    'name': section[5:] if section.lower().startswith(('imap.', 'imap_', 'imap-')) else '',
+                    'protocol': protocol,
+                    'capabilities': account_capabilities(protocol),
+                    'name': '' if section.lower() in ('imap', 'pop3') else (section[5:] if section.lower().startswith(('imap.', 'imap_', 'imap-', 'pop3.', 'pop3_', 'pop3-')) else ''),
                     'account': str(item.get('account', '')).strip(),
                     'server': str(item.get('server', '')).strip(),
                     'port': int(str(item.get('port', '')).strip()),
@@ -123,16 +136,17 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                     'timeout': int(str(item.get('timeout', '')).strip()),
                     'load_remote_images': item.get('load_remote_images') == 'true',
                     'high_fidelity': item.get('high_fidelity') == 'true',
-                    'idle': item.get('idle') == 'true'
+                    'idle': protocol != 'pop3' and item.get('idle') == 'true'
                 })
                 if item.get('password'):
                     base['password_set'] = True
                 accounts.append(base)
         except (TypeError, ValueError, AttributeError, KeyError) as error:
             message = str(error)
-            if message in ('port', 'section'):
+            if message in ('port', 'section', 'protocol'):
                 message = {'port': 'port must be between 1 and 65535',
-                           'section': 'Invalid account section'}[message]
+                           'section': 'Invalid account section',
+                           'protocol': 'protocol must be imap or pop3'}[message]
             else:
                 message = 'Invalid settings value: ' + message
             self.send_json(400, {'error': message})
@@ -169,6 +183,14 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             before = int(before_text)
         query = (params.get('q') or [''])[0]
         mailbox = (params.get('mailbox') or ['INBOX'])[0]
+        section = (params.get('section') or ['imap'])[0]
+        account = next((item for item in server.settings['accounts'] if item['section'].lower() == section.lower()),
+                       server.settings['accounts'][0] if server.settings['accounts'] else {})
+        protocol = account.get('protocol', 'imap')
+        capabilities = account.get('capabilities') or account_capabilities(protocol)
+        if protocol == 'pop3':
+            mailbox = 'INBOX'
+            query = ''
         seen = server.seen_state
         if server.paged_mode:
             # 120 messages (uids 320..201, newest first); uid 320..201 have known subjects for search.
@@ -199,8 +221,9 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             older = uids
         page = older[:limit]
         return {'configured': True, 'total': len(uids), 'has_more': len(older) > len(page),
-                'messages': [make(uid) for uid in page], 'account': 'demo@example.test',
-                'section': 'imap', 'mailbox': mailbox, 'query': query,
+                'messages': [make(uid) for uid in page], 'account': account.get('account', 'demo@example.test'),
+                'section': section, 'protocol': protocol, 'capabilities': capabilities,
+                'mailbox': mailbox, 'query': query,
                 'refresh_interval': 30, 'refreshing': False, 'error': '',
                 'accounts': server.settings['accounts'],
                 'last_success': '2026-12-26 10:00:00'}
@@ -254,6 +277,19 @@ class PreviewHandler(SimpleHTTPRequestHandler):
                                  'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
                                  'text': '正文内容', 'html': '', 'images': [], 'attachments': [],
                                  'load_remote_images': False, 'high_fidelity': False})
+            return
+        if path == '/test-protocol':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            protocol = (query.get('protocol') or ['imap'])[0]
+            account = self.server.settings['accounts'][0]
+            account['protocol'] = protocol
+            account['capabilities'] = account_capabilities(protocol)
+            account['port'] = 995 if protocol == 'pop3' else 993
+            account['idle'] = False
+            self.server.folders = (
+                {'section': 'imap', 'delimiter': '', 'folders': [{'name': 'INBOX', 'attributes': ''}]}
+                if protocol == 'pop3' else self.server.imap_folders)
+            self.send_json(200, {'protocol': protocol})
             return
         if path == '/test-messages':
             query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
@@ -405,7 +441,7 @@ def main():
         server.notify_accounts = default_notify_accounts()
         server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
-        server.folders = {
+        server.imap_folders = server.folders = {
             'section': 'imap', 'delimiter': '/',
             'folders': [
                 {'name': 'INBOX', 'attributes': '(\\hasnochildren)'},

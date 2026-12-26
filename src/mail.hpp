@@ -2,6 +2,7 @@
 #include "config.hpp"
 #include "mime.hpp"
 #include <functional>
+#include <stdexcept>
 
 namespace mailapp {
 // Protocol-neutral mailbox types shared by every backend and the web layer.
@@ -12,6 +13,28 @@ struct MailItem {
     bool seen = false;
     std::string subject, from, sender, to, date;
 };
+
+// Thrown when the selected protocol cannot perform a requested operation at
+// all (for example changing the read state of a POP3 message). The web layer
+// maps it to a 400 response instead of a server error.
+class UnsupportedOperation : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Builds the list item fields from an RFC 822 header block. Shared by IMAP
+// FETCH responses and POP3 TOP/RETR headers.
+inline MailItem mailItemFromHeader(std::uint64_t uid, std::uint64_t size, bool seen, const std::string& rawHeader) {
+    auto h = parseHeaders(rawHeader);
+    MailItem item;
+    item.uid = uid; item.size = size; item.seen = seen;
+    item.subject = decodeHeader(header(h, "subject"));
+    item.from = decodeHeader(header(h, "from"));
+    item.sender = decodeHeader(header(h, "sender"));
+    item.to = decodeHeader(header(h, "to"));
+    item.date = decodeHeader(header(h, "date"));
+    return item;
+}
 
 struct FolderInfo {
     std::string name, attributes;

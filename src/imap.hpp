@@ -361,15 +361,7 @@ inline std::vector<FetchRecord> parseFetch(const std::string& raw) {
     return records;
 }
 inline MailItem makeMailItem(const FetchRecord& record) {
-    auto h = parseHeaders(record.literal);
-    MailItem item;
-    item.uid = record.uid; item.size = record.size; item.seen = record.seen;
-    item.subject = decodeHeader(header(h, "subject"));
-    item.from = decodeHeader(header(h, "from"));
-    item.sender = decodeHeader(header(h, "sender"));
-    item.to = decodeHeader(header(h, "to"));
-    item.date = decodeHeader(header(h, "date"));
-    return item;
+    return mailItemFromHeader(record.uid, record.size, record.seen, record.literal);
 }
 inline std::vector<std::uint64_t> parseSearchIds(const std::string& raw) {
     std::vector<std::uint64_t> ids;
@@ -487,16 +479,6 @@ inline std::string paramString(const std::map<std::string, std::string>& params,
         fake += '"';
     }
     return decodeHeader(mimeParameter(fake, key));
-}
-inline void classifyMimePart(MimePart& part) {
-    part.inlineImage = isInlineImageType(part.mediaType) &&
-        (!part.contentId.empty() || !part.location.empty() || part.disposition == "inline");
-    if (part.disposition == "attachment") part.attachment = true;
-    else if (part.inlineImage) part.attachment = false;
-    else if (part.mediaType == "text/plain" || part.mediaType == "text/html") {
-        if (!part.filename.empty() && part.disposition != "inline") part.attachment = true;
-        else part.bodyText = true;
-    } else part.attachment = true;
 }
 inline void collectBodyParts(const SExpr& node, const std::string& prefix, std::vector<MimePart>& out, int depth = 0) {
     if (!node.list || node.items.empty() || depth > 30) return;
