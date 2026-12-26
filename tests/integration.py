@@ -83,6 +83,7 @@ class MailState:
         self.logins = 0
         self.force_disconnect = False
         self.delete_after_search = False
+        self.noop_drain_size = 0
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -171,6 +172,11 @@ class MockImap(socketserver.StreamRequestHandler):
                         if chunk_size:
                             time.sleep(0.003)
                 elif upper == 'NOOP':
+                    with state.lock:
+                        drain = state.noop_drain_size
+                    if drain:
+                        line = '* OK [DRAIN] ' + 'x' * 1000 + '\r\n'
+                        self.send(line * (drain // len(line)))
                     self.send(tag + ' OK NOOP completed\r\n')
                 elif upper == 'LOGOUT':
                     self.send('* BYE closing\r\n' + tag + ' OK LOGOUT completed\r\n')
@@ -447,6 +453,20 @@ def run(executable):
                 until(lambda: request(http_port)[1]['last_success'] and not request(http_port)[1]['error'] and request(http_port)[1]['total'] == 0, 'automatic recovery into empty inbox')
                 assert not state.seen
                 print('PASS: login failure, retained list on error, automatic recovery, empty inbox')
+
+                with state.lock:
+                    state.noop_drain_size = 150000
+                    state.messages[507] = (b'From: drain@example.test\r\nSubject: drain\r\n'
+                                           b'Content-Type: text/plain; charset=utf-8\r\n\r\n' + b'x' * 1000000)
+                try:
+                    status, message = request(http_port, '/api/message/507')
+                    assert status == 200 and len(message['text']) == 1000000, message
+                finally:
+                    with state.lock:
+                        state.noop_drain_size = 0
+                        del state.messages[507]
+                until(lambda: request(http_port)[1]['total'] == 0, 'drain fixture removed')
+                print('PASS: NOOP drain metadata does not consume the FETCH response size budget')
 
                 with state.lock:
                     state.messages[506] = b'From: race@example.test\r\nSubject: race\r\n\r\nbody\r\n'
