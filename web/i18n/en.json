@@ -135,5 +135,10 @@
   "loadMore": "Load more",
   "loadingMore": "Loading more…",
   "loadedSummary": "Loaded {loaded} of {total}",
-  "noticeLoadMoreError": "Failed to load more: {error}"
+  "noticeLoadMoreError": "Failed to load more: {error}",
+  "notifications": "New mail notifications",
+  "notifyOff": "Off (default)",
+  "notifyOn": "On",
+  "notifyDenied": "Browser notification permission was not granted; keeping notifications off",
+  "notifyUnsupported": "Desktop notifications are unavailable here (open via localhost, 127.0.0.1 or HTTPS)"
 }

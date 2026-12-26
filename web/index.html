@@ -252,6 +252,7 @@
     .new-account-row { display: flex; align-items: center; gap: 8px; margin: 0 0 10px 16px; font-size: 13px; color: var(--muted-2); }
     .new-account-row input { font: inherit; font-size: 13px; padding: 5px 10px; border: 1px solid var(--border-input); border-radius: 6px; width: 200px; color: var(--fg); background: var(--input-bg); }
     .modal-note { font-size: 12px; color: var(--faint); line-height: 1.5; }
+    #notifyHint { margin-top: 6px; }
     .modal-foot { padding: 10px 22px; border-top: 1px solid var(--border); display: flex; justify-content: flex-end; gap: 10px; align-items: center; }
     .modal-error { color: var(--danger); font-size: 12px; line-height: 1.5; margin-right: auto; overflow-wrap: anywhere; }
     .btn-primary { background: var(--primary-bg); color: var(--primary-fg); border: 0; border-radius: 7px; padding: 9px 18px; }
@@ -330,7 +331,9 @@
           <label class="field"><span data-i18n="theme">外观主题</span><select id="cfgTheme"></select></label>
           <label class="field"><span data-i18n="timezone">时间显示时区</span><select id="cfgTimezone"></select></label>
           <label class="field"><span data-i18n="timeFormat">时间格式</span><input id="cfgTimeFormat" type="text" spellcheck="false" placeholder="YYYY-MM-DD HH:mm"></label>
+          <label class="field"><span data-i18n="notifications">新邮件通知</span><select id="cfgNotify"><option value="off" data-i18n="notifyOff">关闭（默认）</option><option value="on" data-i18n="notifyOn">开启</option></select></label>
         </div>
+        <div class="modal-note" id="notifyHint" hidden></div>
       </div>
       <div class="settings-section">
         <div class="modal-group" data-i18n="mailAccounts">邮箱账户</div>
@@ -466,6 +469,137 @@ if (darkMedia) {
   const onSystemTheme = () => { if (themePref === 'auto') applyTheme(); };
   if (darkMedia.addEventListener) darkMedia.addEventListener('change', onSystemTheme);
   else if (darkMedia.addListener) darkMedia.addListener(onSystemTheme);
+}
+/* 新邮件通知：仅保存在当前浏览器；开启时才申请权限，未授予权限时保持关闭且不请求通知接口 */
+const NOTIFY_KEY = 'email-reader-notify';
+let notifyPref = 'off', notifyHintKey = '', notificationPolling = null;
+const notifyKnown = new Map();
+try { if (localStorage.getItem(NOTIFY_KEY) === 'on') notifyPref = 'on'; } catch (_) {}
+function notifySupported() {
+  return typeof Notification === 'function' && window.isSecureContext !== false;
+}
+function notifyReady() {
+  return notifySupported() && Notification.permission === 'granted';
+}
+function syncNotifyControls() {
+  const select = $('cfgNotify');
+  if (select) select.value = notifyPref;
+  const hint = $('notifyHint');
+  if (hint) { hint.textContent = notifyHintKey ? t(notifyHintKey) : ''; hint.hidden = !notifyHintKey; }
+}
+function setNotifyPreference(value, hintKey = '') {
+  notifyPref = value === 'on' ? 'on' : 'off';
+  notifyHintKey = notifyPref === 'on' ? '' : (hintKey || '');
+  notifyKnown.clear();
+  try { localStorage.setItem(NOTIFY_KEY, notifyPref); } catch (_) {}
+  syncNotifyControls();
+}
+function validateNotifyPreference() {
+  if (notifyPref !== 'on') return;
+  if (!notifySupported()) setNotifyPreference('off', 'notifyUnsupported');
+  else if (Notification.permission !== 'granted') setNotifyPreference('off', 'notifyDenied');
+}
+validateNotifyPreference();
+async function requestNotificationPermission() {
+  try {
+    if (typeof Notification.requestPermission !== 'function') return 'denied';
+    if (Notification.requestPermission.length >= 1) {
+      return await new Promise(resolve => { Notification.requestPermission(resolve); });
+    }
+    const result = Notification.requestPermission();
+    return result && typeof result.then === 'function' ? await result : 'denied';
+  } catch (_) { return 'denied'; }
+}
+async function setNotificationsEnabled() {
+  if (notifyPref === 'on') return;
+  if (!notifySupported()) { setNotifyPreference('off', 'notifyUnsupported'); return; }
+  let permission = Notification.permission;
+  if (permission !== 'granted' && permission !== 'denied') permission = await requestNotificationPermission();
+  if ($('cfgNotify') && $('cfgNotify').value !== 'on') return;
+  if (permission === 'granted') {
+    setNotifyPreference('on');
+    pollNotifications();
+  } else {
+    setNotifyPreference('off', 'notifyDenied');
+  }
+}
+function notificationSenderTitle(value) {
+  const first = splitAddressList(value || '').map(parseAddress).find(Boolean);
+  return (first && (first.name || first.address)) || t('unknownSender');
+}
+function showMailNotification(acc, message, multi) {
+  if (!notifyReady()) return;
+  const title = notificationSenderTitle(message.from);
+  const subject = message.subject || t('noSubject');
+  const accountText = multi ? ' · ' + sectionName(acc) : '';
+  try {
+    const notification = new Notification(title, {
+      body: subject + accountText,
+      tag: 'email-reader-' + acc.section + '-' + message.uid
+    });
+    notification.onclick = () => {
+      try { notification.close(); } catch (_) {}
+      openNotificationTarget(acc.section, acc.mailbox || 'INBOX', String(message.uid));
+    };
+  } catch (_) {}
+}
+function openNotificationTarget(section, mailbox, uid) {
+  try { window.focus(); } catch (_) {}
+  if (!uid) return;
+  const list = accounts();
+  const target = list.find(acc => acc.section === section) || null;
+  const changedAccount = activeSection !== section;
+  const targetMailbox = mailbox || (target && target.mailbox) || 'INBOX';
+  const changedFolder = !activeFolder || activeFolder.toLowerCase() !== targetMailbox.toLowerCase();
+  const hadSearch = !!searchQuery;
+  activeSection = section;
+  activeFolder = targetMailbox;
+  selected = '';
+  closeAccountMenu();
+  closeMobileNav();
+  renderAccountBox();
+  clearSearch(true);
+  if (changedAccount || changedFolder || hadSearch) {
+    updateListTitle(true);
+    updateAccount();
+    if (changedAccount) { renderList([]); loadFolders(); }
+    poll();
+  }
+  openMail(String(uid));
+}
+async function pollNotifications() {
+  if (notifyPref !== 'on' || needsLogin) return;
+  if (notificationPolling) return notificationPolling;
+  if (!notifyReady()) { setNotifyPreference('off', 'notifyDenied'); return; }
+  notificationPolling = (async () => {
+    try {
+      const data = await api('/api/notifications');
+      const list = Array.isArray(data.accounts) ? data.accounts : [];
+      const multi = list.length > 1;
+      for (const acc of list) {
+        if (!acc || !acc.section || acc.error) continue;
+        const messages = Array.isArray(acc.messages) ? acc.messages : [];
+        const numbers = messages.map(message => Number(message.uid)).filter(uid => Number.isFinite(uid) && uid > 0);
+        const newest = numbers.length ? Math.max(...numbers) : 0;
+        const previous = notifyKnown.get(acc.section);
+        // The first response for an account only records its newest UID as the
+        // baseline, so mail that existed before enabling never triggers a notice.
+        if (previous === undefined) { notifyKnown.set(acc.section, newest); continue; }
+        if (newest <= previous) {
+          if (newest < previous) notifyKnown.set(acc.section, newest);
+          continue;
+        }
+        const fresh = messages.filter(message => Number(message.uid) > previous).slice(0, 5);
+        notifyKnown.set(acc.section, newest);
+        for (const message of fresh.slice().reverse()) showMailNotification(acc, message, multi);
+      }
+    } catch (_) {
+      // 通知轮询失败不打断列表刷新，等待下一轮再试
+    } finally {
+      notificationPolling = null;
+    }
+  })();
+  return notificationPolling;
 }
 /* 时间显示偏好：默认按浏览器时区与常用格式显示，可在设置中调整并保存在当前浏览器 */
 const TIMEZONE_KEY = 'email-reader-timezone', TIME_FORMAT_KEY = 'email-reader-time-format';
@@ -614,6 +748,7 @@ function applyStaticTexts() {
   buildThemeOptions();
   buildTimezoneOptions();
   buildTimeFormatInput();
+  syncNotifyControls();
 }
 function rerenderUI() {
   applyStaticTexts();
@@ -1071,6 +1206,7 @@ function renderHttpSettings() {
   $('cfgOpenBrowser').value = settingsHttp.open_browser ? 'true' : 'false';
   $('cfgAccessPassword').value = settingsHttp._password || '';
   $('cfgAccessPassword').placeholder = settingsHttp.access_password_set ? t('passwordPlaceholder') : t('accessPasswordPlaceholder');
+  syncNotifyControls();
 }
 async function openSettings() {
   closeMobileNav();
@@ -2176,6 +2312,10 @@ $('cfgLanguage').addEventListener('change', async event => {
 $('cfgTheme').addEventListener('change', event => {
   setThemePreference(event.target.value);
 });
+$('cfgNotify').addEventListener('change', event => {
+  if (event.target.value === 'on') setNotificationsEnabled();
+  else setNotifyPreference('off');
+});
 $('cfgTimezone').addEventListener('change', event => {
   timezonePref = TIMEZONES.includes(event.target.value) ? event.target.value : 'browser';
   try { localStorage.setItem(TIMEZONE_KEY, timezonePref); } catch (_) {}
@@ -2238,6 +2378,7 @@ async function startApp() {
     await poll();
   }
   await loadFolders();
+  pollNotifications();
 }
 $('loginSubmit').addEventListener('click', submitLogin);
 $('loginPassword').addEventListener('keydown', event => { if (event.key === 'Enter') submitLogin(); });
@@ -2250,7 +2391,11 @@ loadI18n().then(rerenderUI);
   } catch (_) {}
   await startApp();
 })();
-setInterval(() => { if (!needsLogin) poll(); }, 2000);
+setInterval(() => {
+  if (needsLogin) return;
+  poll();
+  pollNotifications();
+}, 2000);
 </script>
 </body>
 </html>

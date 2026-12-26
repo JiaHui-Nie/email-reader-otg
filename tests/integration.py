@@ -1350,6 +1350,7 @@ def run(executable):
                 code, page_html = request(remote_port, '/')
                 assert code == 200 and 'loginGate' in page_html and 'remote-secret' not in page_html
                 assert request(remote_port, '/api/messages')[0] == 401
+                assert request(remote_port, '/api/notifications')[0] == 401
                 assert request(remote_port, '/api/attachment/101/2')[0] == 401
                 assert request(remote_port, '/api/refresh', 'POST')[0] == 401
                 assert request(remote_port, '/api/message/101/seen', 'POST',
@@ -1367,6 +1368,9 @@ def run(executable):
                 cookie = set_cookie.split(';', 1)[0]
                 auth = {'Cookie': cookie}
                 until(lambda: request(remote_port, '/api/messages', headers=auth)[1].get('last_success'), 'authenticated refresh')
+                code, notices = request(remote_port, '/api/notifications', headers=auth)
+                assert code == 200 and len(notices['accounts']) == 1, notices
+                assert notices['accounts'][0]['section'] == 'imap' and notices['accounts'][0]['messages'][0]['uid'] == '101', notices
                 code, session = request(remote_port, '/api/session', headers=auth)
                 assert session == {'auth_required': True, 'authenticated': True}, session
                 code, attachment, _ = remote_request('/api/attachment/101/2', headers=auth)
@@ -1388,6 +1392,7 @@ def run(executable):
                 code, _, _ = remote_request('/api/logout', 'POST', b'', {'Cookie': cookie, 'Origin': remote_origin})
                 assert code == 200
                 assert request(remote_port, '/api/messages', headers=auth)[0] == 401
+                assert request(remote_port, '/api/notifications', headers=auth)[0] == 401
                 for _ in range(5):
                     code, _, _ = remote_request('/api/login', 'POST', json.dumps({'password': 'wrong'}).encode(), {'Content-Type': 'application/json', 'Origin': remote_origin})
                     assert code == 401, code
@@ -1629,6 +1634,94 @@ def run(executable):
                 assert code == 200 and tail['total'] == 121 and tail['has_more'] is False, tail
                 assert [m['uid'] for m in tail['messages']] == [str(uid) for uid in range(220, 200, -1)], tail
                 print('PASS: new mail joins the refreshed window and older pages keep their cursor')
+            finally:
+                stop(process)
+        with state.lock:
+            state.seen.clear()
+            state.messages = {101: sample_message()}
+
+        # New-mail notifications: one endpoint reports the newest five headers of
+        # every ready account, reuses the list refresh interval and skips accounts
+        # that are not fully configured.
+        with state.lock:
+            state.messages = {}
+            for uid in range(501, 508):
+                state.messages[uid] = (
+                    b'From: Notify %d <notify%d@example.test>\r\nTo: reader@example.test\r\n'
+                    b'Subject: notify %d\r\nDate: Fri, 11 Dec 2026 10:00:00 +0800\r\n'
+                    b'Content-Type: text/plain; charset=utf-8\r\n\r\nnotify body %d\r\n' % (uid, uid, uid, uid))
+            state.seen.add(506)
+            state.folder_messages['Work/Projects'] = {
+                901: b'From: boss@example.test\r\nSubject: project plan\r\n\r\nhello\r\n'
+            }
+        notify_port = unused_port()
+        notify_config = temp / 'notify.ini'
+        write_config(notify_config, imap.server_address[1], notify_port)
+        notify_config.write_text(notify_config.read_text(encoding='utf-8-sig')
+            .replace('refresh_interval = 1', 'refresh_interval = 2'), encoding='utf-8')
+        notify_log = temp / 'notify.log'
+        with notify_log.open('wb') as output:
+            process = launch(executable, notify_config, temp, output)
+            try:
+                def notify_ready():
+                    code, data = request(notify_port, '/api/notifications')
+                    accounts = data.get('accounts') if code == 200 else None
+                    return data if accounts and accounts[0].get('total') == 7 and accounts[0].get('messages') else None
+                ready = until(notify_ready, 'notifications endpoint initial refresh')
+                account = ready['accounts'][0]
+                assert account['section'] == 'imap' and account['name'] == '' and account['account'] == 'reader@example.test', account
+                assert account['mailbox'] == 'INBOX' and account['error'] == '', account
+                assert account['total'] == 7 and len(account['messages']) == 5, account
+                assert [m['uid'] for m in account['messages']] == ['507', '506', '505', '504', '503'], account
+                assert account['messages'][0]['subject'] == 'notify 507', account['messages'][0]
+                assert account['messages'][0]['from'] == 'Notify 507 <notify507@example.test>', account['messages'][0]
+                assert account['messages'][1]['seen'] is True and account['messages'][0]['seen'] is False, account['messages'][:2]
+                assert set(account['messages'][0]) == {'uid', 'subject', 'from', 'date', 'seen'}, account['messages'][0]
+
+                cached_searches = state.searches
+                for _ in range(3):
+                    assert request(notify_port, '/api/notifications')[0] == 200
+                assert state.searches == cached_searches, (cached_searches, state.searches)
+
+                with state.lock:
+                    state.messages[508] = (
+                        b'From: Notify 508 <notify508@example.test>\r\nTo: reader@example.test\r\n'
+                        b'Subject: notify 508\r\nDate: Fri, 11 Dec 2026 11:00:00 +0800\r\n'
+                        b'Content-Type: text/plain; charset=utf-8\r\n\r\nnotify body 508\r\n')
+                def notified_new():
+                    code, data = request(notify_port, '/api/notifications')
+                    if code != 200 or not data.get('accounts'):
+                        return None
+                    current = data['accounts'][0]
+                    return current if current.get('total') == 8 and current.get('messages') and current['messages'][0]['uid'] == '508' else None
+                updated = until(notified_new, 'notifications refresh after the minimum interval', timeout=10)
+                assert [m['uid'] for m in updated['messages']] == ['508', '507', '506', '505', '504'], updated
+                print('PASS: notifications endpoint returns newest five headers, throttles refreshes and picks up new mail')
+            finally:
+                stop(process)
+
+        multi_notify_port = unused_port()
+        multi_notify_config = temp / 'notify-multi.ini'
+        multi_notify_config.write_text(
+            account_section('imap', imap.server_address[1]) + '\n' +
+            account_section('imap.Work', imap.server_address[1], mailbox='Work/Projects') + '\n' +
+            account_section('imap.Empty', imap.server_address[1], server='', username='', password='') + '\n' +
+            http_section(multi_notify_port), encoding='utf-8-sig')
+        with log_path.open('wb') as output:
+            process = launch(executable, multi_notify_config, temp, output)
+            try:
+                def multi_notify_ready():
+                    code, data = request(multi_notify_port, '/api/notifications')
+                    accounts = data.get('accounts') if code == 200 else None
+                    return data if accounts and len(accounts) == 2 and all(a.get('messages') for a in accounts) else None
+                data = until(multi_notify_ready, 'multi-account notifications')
+                assert [a['section'] for a in data['accounts']] == ['imap', 'imap.Work'], data['accounts']
+                work = data['accounts'][1]
+                assert work['name'] == 'Work' and work['mailbox'] == 'Work/Projects', work
+                assert work['account'] == 'reader@example.test', work
+                assert [m['uid'] for m in work['messages']] == ['901'] and work['messages'][0]['subject'] == 'project plan', work
+                assert 'imap.Empty' not in json.dumps(data)
+                print('PASS: notifications cover every ready account and skip unconfigured ones')
             finally:
                 stop(process)
         with state.lock:
