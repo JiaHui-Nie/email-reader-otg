@@ -8,7 +8,7 @@ struct Config {
     std::string server, username, password, proxy;
     std::string security = "ssl", mailbox = "INBOX";
     int imapPort = 993, refreshSeconds = 30;
-    int maxMessages = 50, maxMessageMb = 20, timeoutSeconds = 30;
+    int maxMessages = 50, maxMessageMb = 20, timeoutSeconds = 30, maxAttachmentMb = 50;
     bool loadRemoteImages = false, idle = false, highFidelity = false;
     bool ready() const { return !server.empty() && !username.empty() && !password.empty(); }
 };
@@ -123,6 +123,7 @@ inline AppConfig loadConfig(const fs::path& path) {
         c.refreshSeconds = values.number(c.section, "refresh_interval", 30, 1, 86400);
         c.maxMessages = values.number(c.section, "max_messages", 50, 1, 200);
         c.maxMessageMb = values.number(c.section, "max_message_mb", 20, 1, 100);
+        c.maxAttachmentMb = values.number(c.section, "max_attachment_mb", 50, 1, 2048);
         c.timeoutSeconds = values.number(c.section, "timeout", 30, 5, 300);
         c.mailbox = values.str("mailbox", "INBOX");
         c.proxy = values.str("proxy", "");

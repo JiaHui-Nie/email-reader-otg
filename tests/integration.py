@@ -86,6 +86,129 @@ def searchable_text(raw):
         return raw.decode('utf-8', 'replace').lower()
 
 
+def raw_part_literal(part):
+    encoding = (part.get('Content-Transfer-Encoding') or '7bit').strip().lower()
+    if encoding in ('base64', 'quoted-printable', '7bit', '8bit'):
+        payload = part.get_payload(decode=False)
+        if isinstance(payload, str):
+            try:
+                return payload.encode('ascii')
+            except UnicodeEncodeError:
+                pass
+    payload = part.get_payload(decode=True)
+    return payload if isinstance(payload, bytes) else b''
+
+
+def mime_parts(raw):
+    """Split a raw message into IMAP-numbered leaf parts using the same numbering as BODYSTRUCTURE."""
+    root = email.message_from_bytes(raw, policy=email.policy.compat32)
+    parts = {}
+
+    def walk(part, section):
+        if part.is_multipart():
+            for index, child in enumerate(part.get_payload(), 1):
+                walk(child, (section + '.' if section else '') + str(index))
+        else:
+            parts[section or '1'] = (part, raw_part_literal(part))
+
+    walk(root, '')
+    return root, parts
+
+
+def imap_quote(value):
+    return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def header_parameters(part, header):
+    """Keep raw parameter tokens (including RFC 2231 filename* / filename*0*) like real IMAP servers may."""
+    value = part.get(header) or ''
+    items, current, quoted, escape = [], '', False, False
+    for ch in str(value):
+        if escape:
+            current += ch
+            escape = False
+            continue
+        if ch == '\\' and quoted:
+            escape = True
+            current += ch
+            continue
+        if ch == '"':
+            quoted = not quoted
+            current += ch
+            continue
+        if ch == ';' and not quoted:
+            items.append(current)
+            current = ''
+            continue
+        current += ch
+    items.append(current)
+    main = items[0].strip()
+    params = []
+    for item in items[1:]:
+        if '=' not in item:
+            continue
+        key, val = item.split('=', 1)
+        key, val = key.strip(), val.strip()
+        if len(val) >= 2 and val.startswith('"') and val.endswith('"'):
+            val = val[1:-1].replace('\\"', '"').replace('\\\\', '\\')
+        if key:
+            params.append((key, val))
+    return params, main
+
+
+def body_param_list(params):
+    if not params:
+        return 'NIL'
+    flat = []
+    for key, value in params:
+        flat += [imap_quote(key.upper()), imap_quote(value)]
+    return '(' + ' '.join(flat) + ')'
+
+
+def body_structure(raw, size_overrides=None):
+    """Build an IMAP BODYSTRUCTURE string for a raw RFC 822 message."""
+    root, _ = mime_parts(raw)
+
+    def build(part, section):
+        if part.is_multipart():
+            children = [build(child, (section + '.' if section else '') + str(index))
+                        for index, child in enumerate(part.get_payload(), 1)]
+            return '(%s %s)' % (' '.join(children), imap_quote(part.get_content_subtype().upper()))
+        ct_params, _ = header_parameters(part, 'content-type')
+        cid = (part.get('Content-ID') or '').strip()
+        encoding = (part.get('Content-Transfer-Encoding') or '7bit').strip().upper()
+        literal = raw_part_literal(part)
+        size = len(literal)
+        if size_overrides and (section or '1') in size_overrides:
+            size = size_overrides[section or '1']
+        dsp_params, disposition = header_parameters(part, 'content-disposition')
+        dsp = '(%s %s)' % (imap_quote(disposition.upper()), body_param_list(dsp_params)) if disposition else 'NIL'
+        location = (part.get('Content-Location') or '').strip()
+        fields = [imap_quote(part.get_content_maintype().upper()), imap_quote(part.get_content_subtype().upper()),
+                  body_param_list(ct_params), imap_quote(cid) if cid else 'NIL', 'NIL', imap_quote(encoding), str(size)]
+        if part.get_content_maintype().lower() == 'text':
+            fields.append(str(literal.count(b'\n') or 1))
+        fields += ['NIL', dsp, 'NIL', imap_quote(location) if location else 'NIL']
+        return '(' + ' '.join(fields) + ')'
+
+    return build(root, '')
+
+
+def rfc2231_message():
+    return (b'From: files@example.test\r\nTo: reader@example.test\r\nSubject: RFC 2231 attachments\r\n'
+            b'Date: Fri, 11 Dec 2026 11:00:00 +0800\r\nMIME-Version: 1.0\r\n'
+            b'Content-Type: multipart/mixed; boundary="BOUND"\r\n\r\n'
+            b'--BOUND\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 8bit\r\n\r\n'
+            + '见附件。'.encode('utf-8') + b'\r\n'
+            b'--BOUND\r\nContent-Type: application/pdf\r\nContent-Transfer-Encoding: base64\r\n'
+            b'Content-Disposition: attachment; filename="fallback.pdf"; filename*=UTF-8\'\'%E4%B8%AD%E6%96%87%E6%8A%A5%E5%91%8A.pdf\r\n\r\n'
+            b'JVBERi0xLjQK\r\n'
+            b'--BOUND\r\nContent-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n'
+            b'Content-Disposition: attachment;\r\n filename*0*=UTF-8\'\'%E9%95%BF%E6%96%87%E4%BB%B6%E5%90%8D;\r\n filename*1*=%E5%88%86%E6%AE%B5.bin\r\n\r\n'
+            b'QUJDREVGRw==\r\n'
+            b'--BOUND--\r\n')
+
+
 class MailState:
     def __init__(self, remote_image_url='https://tracking.invalid/pixel'):
         self.lock = threading.Lock()
@@ -103,6 +226,7 @@ class MailState:
         self.delete_after_search = False
         self.noop_drain_size = 0
         self.folder_messages = {}
+        self.fetched_parts = []
 
 
 class MockImap(socketserver.StreamRequestHandler):
@@ -182,6 +306,22 @@ class MockImap(socketserver.StreamRequestHandler):
                         messages = sorted(active.items())
                         chunk_size = state.fetch_chunk_size
                         fail_completion = state.fail_fetch_completion and 'BODY.PEEK[' in upper
+                    if 'BODYSTRUCTURE' in upper and 'BODY.PEEK[' not in upper:
+                        response = []
+                        for sequence, (uid, message) in enumerate(messages, 1):
+                            if uid not in wanted:
+                                continue
+                            with state.lock:
+                                override = state.reported_sizes.get(uid)
+                            sizes = {'1': override} if override is not None else None
+                            response.append('* %d FETCH (UID %d BODYSTRUCTURE %s)\r\n'
+                                            % (sequence, uid, body_structure(message, sizes)))
+                        response.append(tag + ' OK FETCH completed\r\n')
+                        self.send(''.join(response))
+                        continue
+                    sections = re.findall(r'BODY\.PEEK\[([0-9]+(?:\.[0-9]+)*)\]', upper)
+                    want_headers = 'BODY.PEEK[HEADER.FIELDS' in upper
+                    want_full = 'BODY.PEEK[]' in upper
                     response = []
                     for sequence, (uid, message) in enumerate(messages, 1):
                         if uid not in wanted:
@@ -191,18 +331,27 @@ class MockImap(socketserver.StreamRequestHandler):
                                 state.seen.add(uid)
                             flags = '\\Seen' if uid in state.seen else ''
                             reported_size = state.reported_sizes.get(uid, len(message))
-                        if 'BODY.PEEK[HEADER.FIELDS' in upper:
-                            literal = message.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n'
-                            body_name = 'BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)]'
-                        elif 'BODY.PEEK[]' in upper:
-                            literal = message
-                            body_name = 'BODY[]'
-                        else:
+                        if not (want_headers or want_full or sections):
                             response.append(('* %d FETCH (RFC822.SIZE %d UID %d)\r\n' % (sequence, reported_size, uid)).encode('ascii'))
                             continue
-                        # UID after the literal tests metadata parsing independently of field order.
-                        response.append(('* %d FETCH (FLAGS (%s) RFC822.SIZE %d %s {%d}\r\n' % (sequence, flags, reported_size, body_name, len(literal))).encode('ascii'))
-                        response.append(literal)
+                        # UID after the literals tests metadata parsing independently of field order.
+                        response.append(('* %d FETCH (FLAGS (%s) RFC822.SIZE %d' % (sequence, flags, reported_size)).encode('ascii'))
+                        if want_full:
+                            response.append((' BODY[] {%d}\r\n' % len(message)).encode('ascii'))
+                            response.append(message)
+                        if want_headers:
+                            literal = message.split(b'\r\n\r\n', 1)[0] + b'\r\n\r\n'
+                            response.append((' BODY[HEADER.FIELDS (DATE FROM TO SUBJECT)] {%d}\r\n' % len(literal)).encode('ascii'))
+                            response.append(literal)
+                        for section in sections:
+                            parts = mime_parts(message)[1]
+                            if section not in parts:
+                                continue
+                            literal = parts[section][1]
+                            with state.lock:
+                                state.fetched_parts.append((uid, section))
+                            response.append((' BODY[%s] {%d}\r\n' % (section, len(literal))).encode('ascii'))
+                            response.append(literal)
                         response.append((' UID %d)\r\n' % uid).encode('ascii'))
                     response.append((tag + (' NO FETCH rejected\r\n' if fail_completion else ' OK FETCH completed\r\n')).encode('ascii'))
                     payload = b''.join(response)
@@ -377,7 +526,10 @@ def run(executable):
                 assert status == 200, message
                 assert '你好，这是纯文本正文。' in message['text'], message
                 assert '这是网页正文' in message['html'], message
-                assert message['attachments'] == ['example.txt'], message
+                assert len(message['attachments']) == 1, message
+                attachment = message['attachments'][0]
+                assert attachment['filename'] == 'example.txt' and attachment['part'] == '2', attachment
+                assert attachment['content_type'] == 'application/octet-stream' and attachment['size'] > 0, attachment
                 assert len(message['images']) == 3, message
                 assert [item['content_id'] for item in message['images']] == ['preview@email.test', '', 'binary@email.test']
                 assert message['images'][1]['location'] == 'images/logo.png'
@@ -385,7 +537,21 @@ def run(executable):
                     assert image['data_url'].startswith('data:image/png;base64,')
                     assert base64.b64decode(image['data_url'].split(',', 1)[1], validate=True) == PNG_BYTES
                 assert not state.seen
-                print('PASS: MIME multipart, CID/Content-Location images, Base64/quoted-printable/binary image bytes, attachment names and BODY.PEEK')
+                with state.lock:
+                    fetched = [section for uid, section in state.fetched_parts if uid == 101]
+                assert '2' not in fetched, fetched
+                assert {'1.1', '1.2.1', '1.2.2', '1.2.3', '1.2.4'} <= set(fetched), fetched
+                print('PASS: BODYSTRUCTURE part fetch, CID/Content-Location images, Base64/quoted-printable/binary image bytes and BODY.PEEK')
+
+                with OPENER.open('http://127.0.0.1:%d/api/attachment/101/2' % http_port, timeout=12) as response:
+                    attachment_body = response.read()
+                    disposition = response.headers.get('Content-Disposition', '')
+                    assert response.status == 200 and attachment_body == b'not downloaded by the browser', attachment_body
+                    assert 'filename="example.txt"' in disposition and "filename*=UTF-8''example.txt" in disposition, disposition
+                    assert response.headers.get('Content-Type', '').startswith('application/octet-stream'), response.headers
+                    assert response.headers.get('X-Content-Type-Options') == 'nosniff'
+                assert request(http_port, '/api/attachment/101/1')[0] == 502
+                print('PASS: attachment download by part with Content-Disposition and body-part restriction')
 
                 status, html = request(http_port, '/')
                 assert status == 200 and '本地邮箱' in html and 'iframe' in html
@@ -409,8 +575,11 @@ def run(executable):
                 base_searches = state.searches
                 until(lambda: request(http_port)[1] and state.searches >= base_searches + 10, 'many request-driven refreshes', timeout=20)
                 # 4 HTTP worker threads plus the startup thread each log in at
-                # most once, while every refresh issues a SEARCH command.
-                assert state.logins <= 5, state.logins
+                # most once, while every refresh issues a SEARCH command. Viewing
+                # message 101 adds one reconnect: libcurl finishes a short literal
+                # (BODY.PEEK[1.2.3]) before reading the trailing FETCH metadata,
+                # leaving unread bytes on the socket so the connection is renewed.
+                assert state.logins <= 6, state.logins
                 print('PASS: IMAP easy handle reuses the authenticated connection across refreshes')
 
                 malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
@@ -430,6 +599,27 @@ def run(executable):
                         del state.messages[405]
                 until(lambda: request(http_port)[1]['total'] == 2, 'malformed UTF-8 fixture removed')
                 print('PASS: invalid UTF-8 byte does not garble the rest of a UTF-8 message')
+
+                with state.lock:
+                    state.messages[406] = rfc2231_message()
+                try:
+                    until(lambda: request(http_port)[1]['total'] == 3, 'RFC 2231 fixture loaded')
+                    status, rfc = request(http_port, '/api/message/406')
+                    assert status == 200 and '见附件。' in rfc['text'], rfc
+                    names = {item['filename']: item for item in rfc['attachments']}
+                    assert set(names) == {'中文报告.pdf', '长文件名分段.bin'}, names
+                    with OPENER.open('http://127.0.0.1:%d/api/attachment/406/%s' % (http_port, names['中文报告.pdf']['part']), timeout=12) as response:
+                        assert response.read() == b'%PDF-1.4\n' and response.status == 200
+                        disposition = response.headers.get('Content-Disposition', '')
+                        assert "filename*=UTF-8''%E4%B8%AD%E6%96%87%E6%8A%A5%E5%91%8A.pdf" in disposition, disposition
+                        assert response.headers.get('Content-Type', '').startswith('application/pdf')
+                    with OPENER.open('http://127.0.0.1:%d/api/attachment/406/%s' % (http_port, names['长文件名分段.bin']['part']), timeout=12) as response:
+                        assert response.read() == b'ABCDEFG' and response.status == 200
+                finally:
+                    with state.lock:
+                        state.messages.pop(406, None)
+                until(lambda: request(http_port)[1]['total'] == 2, 'RFC 2231 fixture removed')
+                print('PASS: RFC 2231 filename* and filename*0*/filename*1* attachments decode and download')
 
                 with state.lock:
                     state.fetch_chunk_size = 97
