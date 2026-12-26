@@ -135,5 +135,10 @@
   "loadMore": "加载更多",
   "loadingMore": "正在加载…",
   "loadedSummary": "已加载 {loaded} / 共 {total} 封",
-  "noticeLoadMoreError": "加载更多失败：{error}"
+  "noticeLoadMoreError": "加载更多失败：{error}",
+  "notifications": "新邮件通知",
+  "notifyOff": "关闭（默认）",
+  "notifyOn": "开启",
+  "notifyDenied": "未获得浏览器通知权限，已保持关闭",
+  "notifyUnsupported": "当前浏览器或访问方式不支持桌面通知（需通过 localhost、127.0.0.1 或 HTTPS 访问）"
 }

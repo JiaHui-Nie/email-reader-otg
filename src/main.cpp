@@ -507,6 +507,51 @@ public:
                 {"total", ids.size()}, {"has_more", hasMore},
                 {"messages", std::move(items)}, {"accounts", std::move(accounts)}};
     }
+    // Called only while the browser has new-mail notifications enabled: refreshes
+    // each ready account with the same interval rule as the list and returns its
+    // newest five headers so the page can detect new UIDs without viewing it.
+    Json notifications() {
+        auto states = statesSnapshot();
+        Json accounts = Json::array();
+        for (const auto& state : states) {
+            auto cfg = state->configSnapshot();
+            if (!cfg.ready()) continue;
+            auto target = cfg.mailbox;
+            auto cache = state->cacheFor(target);
+            std::vector<std::uint64_t> ids;
+            std::string error, lastSuccess;
+            bool refreshing = false;
+            try {
+                state->performRefresh(target, false);
+                {
+                    std::lock_guard<std::mutex> lock(cache->mutex);
+                    ids = cache->ids;
+                    error = cache->error;
+                    lastSuccess = cache->lastSuccess;
+                    refreshing = cache->refreshing;
+                }
+                std::vector<std::uint64_t> slice(ids.begin(),
+                    ids.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(ids.size(), 5)));
+                auto view = state->headersFor(target, cfg, slice);
+                auto messages = Json::array();
+                for (const auto& item : view) {
+                    messages.push_back({{"uid", std::to_string(item.uid)}, {"subject", item.subject},
+                                        {"from", item.from}, {"date", item.date}, {"seen", item.seen}});
+                }
+                accounts.push_back({{"section", cfg.section}, {"name", cfg.name}, {"account", cfg.username},
+                                    {"mailbox", target}, {"total", ids.size()}, {"error", error},
+                                    {"refreshing", refreshing}, {"last_success", lastSuccess},
+                                    {"messages", std::move(messages)}});
+            } catch (const std::exception& e) {
+                error = redactText(e.what());
+                log("ERROR", cfg.section + " / notifications: " + error);
+                accounts.push_back({{"section", cfg.section}, {"name", cfg.name}, {"account", cfg.username},
+                                    {"mailbox", target}, {"total", 0}, {"error", error},
+                                    {"messages", Json::array()}});
+            }
+        }
+        return {{"accounts", std::move(accounts)}};
+    }
     Json settings() const {
         Json http, accounts = Json::array();
         {
@@ -1020,6 +1065,10 @@ int run(const std::vector<fs::path>& arguments) {
                 respond(response, {{"error", error}}, error == "Unknown account section" ? 404 : 502);
             }
         });
+        server.Get("/api/notifications", [&](const httplib::Request&, httplib::Response& response) {
+            try { respond(response, service.notifications()); }
+            catch (const std::exception& e) { respond(response, {{"error", service.redact(e.what())}}, 502); }
+        });
         server.Get(R"(/api/message/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
             try {
                 auto uid = std::stoull(request.matches[1].str());
@@ -1090,7 +1139,8 @@ int run(const std::vector<fs::path>& arguments) {
             respond(response, {{"error", "Internal server error; check the console"}}, 500);
         });
         server.set_logger([](const httplib::Request& request, const httplib::Response& response) {
-            if (!starts(request.path, "/api/messages") && request.path != "/favicon.ico" && request.path != "/api/ping")
+            if (!starts(request.path, "/api/messages") && !starts(request.path, "/api/notifications") &&
+                request.path != "/favicon.ico" && request.path != "/api/ping")
                 log("HTTP", request.method + ' ' + request.path + " -> " + std::to_string(response.status));
         });
     };

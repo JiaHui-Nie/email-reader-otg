@@ -29,6 +29,14 @@ async function waitFor(condition, timeout = 5000) {
   }
   return false;
 }
+async function waitUntil(condition, timeout = 5000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await condition()) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return false;
+}
 function render(html, parent) {
   return new Promise(resolve => {
     const frame = document.createElement('iframe');
@@ -449,7 +457,9 @@ appFrame.addEventListener('load', async () => {
     const modal = folderDoc.getElementById('settingsModal');
     const cfg = id => folderDoc.getElementById(id);
     const httpPort = app.location.port;
-    check(modal && modal.hidden && !modal.querySelector('.modal-note') && !modal.querySelector('[data-i18n="settingsPreviewNote"]')
+    check(modal && modal.hidden && modal.querySelectorAll('.modal-note').length === 1
+      && modal.querySelector('.modal-note').id === 'notifyHint' && modal.querySelector('.modal-note').hidden
+      && !modal.querySelector('[data-i18n="settingsPreviewNote"]')
       && cfg('settingsError') && cfg('settingsError').hidden && cfg('settingsSave'),
       '设置弹窗初始隐藏并带错误提示区域，已移除样式预览说明节点');
     const packs = await Promise.all(['zh-CN', 'en'].map(async code => (await fetch('/api/i18n/' + code)).json()));
@@ -881,6 +891,154 @@ appFrame.addEventListener('load', async () => {
       && !!layoutDoc.querySelector('#list .mail[data-uid="101"]')
       && layoutDoc.querySelector('#list .mail[data-uid="101"]') !== firstMailNode),
       '恢复默认邮件夹具用于后续窄屏测试');
+    // 新邮件通知：开关只在设置中，覆盖权限申请/拒绝/收回、基线、去重与单次上限、点击跳转和多账户切换
+    const notifySelect = layoutDoc.getElementById('cfgNotify');
+    const notifyHint = layoutDoc.getElementById('notifyHint');
+    check(notifySelect && notifySelect.value === 'off' && notifyHint && notifyHint.hidden
+      && notifySelect.options.length === 2
+      && notifySelect.options[0].textContent === app.t('notifyOff')
+      && notifySelect.options[1].textContent === app.t('notifyOn')
+      && layoutDoc.querySelectorAll('#sidebarBottom #themeToggle').length === 1
+      && !layoutDoc.querySelector('#sidebarBottom [id*="otif"]'),
+      '新邮件通知开关位于设置中，默认关闭，侧栏不增加快捷按钮');
+    const notifyReport = async (query = '') => (await (await fetch('/test-notifications' + query)).json());
+    check((await notifyReport()).requests === 0, '未开启通知时不请求通知接口');
+    const notices = [];
+    let fakePermission = 'default', nextPermission = 'granted', permissionRequests = 0;
+    class FakeNotification {
+      constructor(title, options) {
+        this.title = title; this.options = options || {}; this.closed = false; this.onclick = null;
+        notices.push(this);
+      }
+      close() { this.closed = true; }
+    }
+    Object.defineProperty(FakeNotification, 'permission', {get: () => fakePermission});
+    FakeNotification.requestPermission = () => {
+      permissionRequests += 1;
+      fakePermission = nextPermission;
+      return Promise.resolve(fakePermission);
+    };
+    app.Notification = FakeNotification;
+    app.Notification = undefined;
+    notifySelect.value = 'on';
+    notifySelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => notifySelect.value === 'off'
+      && app.localStorage.getItem('email-reader-notify') === 'off'
+      && !notifyHint.hidden && notifyHint.textContent === app.t('notifyUnsupported')),
+      '浏览器不支持通知时保持关闭并提示原因');
+    app.Notification = FakeNotification;
+    nextPermission = 'denied'; fakePermission = 'default';
+    notifySelect.value = 'on';
+    notifySelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => notifySelect.value === 'off' && permissionRequests === 1
+      && app.localStorage.getItem('email-reader-notify') === 'off'
+      && !notifyHint.hidden && notifyHint.textContent === app.t('notifyDenied')),
+      '用户拒绝通知权限时恢复关闭并提示原因');
+    check((await notifyReport()).requests === 0, '权限被拒时不请求通知接口');
+    nextPermission = 'granted'; fakePermission = 'default';
+    notifySelect.value = 'on';
+    notifySelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => notifySelect.value === 'on'
+      && app.localStorage.getItem('email-reader-notify') === 'on'
+      && notifyHint.hidden && permissionRequests === 2),
+      '授予权限后开启通知并保存浏览器偏好');
+    check(await waitUntil(async () => (await notifyReport()).requests >= 1), '开启后开始请求通知接口并建立基线');
+    await app.pollNotifications();
+    check(notices.length === 0, '首次响应仅记录当前最新 UID 基线，不补发旧邮件通知');
+    await notifyReport('?add_section=imap&add_uid=103');
+    await app.pollNotifications();
+    check(notices.length === 1 && notices[0].title === 'New Sender' && notices[0].options.body === 'New mail 103'
+      && notices[0].options.tag === 'email-reader-imap-103' && typeof notices[0].onclick === 'function',
+      '新邮件到达时弹出系统通知：标题取发件人显示名、正文取主题，tag 按账户与 UID 去重');
+    await notifyReport('?add_section=imap&add_uid=104');
+    await notifyReport('?add_section=imap&add_uid=105');
+    await app.pollNotifications();
+    check(notices.length === 3 && notices[1].options.tag === 'email-reader-imap-104'
+      && notices[2].options.tag === 'email-reader-imap-105',
+      '多封新邮件逐封提示并按 UID 顺序通知');
+    await notifyReport('?add_section=imap&add_uids=106,107,108,109,110,111');
+    await app.pollNotifications();
+    check(notices.length === 8
+      && JSON.stringify(notices.slice(3).map(notice => notice.options.tag))
+        === JSON.stringify(['107', '108', '109', '110', '111'].map(uid => 'email-reader-imap-' + uid)),
+      '单次响应最多提示 5 封最新邮件');
+    searchInputEl.value = 'batch';
+    searchInputEl.dispatchEvent(new app.Event('input', {bubbles: true}));
+    check(await waitFor(() => layoutDoc.getElementById('count').textContent === app.t('searchResults', {q: 'batch', total: 2})),
+      '通知点击前先打开搜索状态');
+    const notice103 = notices.find(notice => notice.options.tag === 'email-reader-imap-103');
+    notice103.onclick();
+    check(await waitFor(() => notice103.closed && searchInputEl.value === ''
+      && layoutDoc.getElementById('searchClear').hidden
+      && layoutDoc.getElementById('subject')?.textContent === '测试邮件 103'
+      && app.document.getElementById('app').classList.contains('mobile-reading')
+      && layoutDoc.getElementById('count').textContent === app.t('countTemplate', {folder: app.t('inbox'), total: 2})),
+      '点击通知清除搜索、回到对应文件夹并打开该邮件');
+    await notifyReport('?multi=1');
+    await app.poll();
+    const noticeCountBeforeWork = notices.length;
+    await app.pollNotifications();
+    check(notices.length === noticeCountBeforeWork, '新出现的账户首次响应只记录基线');
+    await notifyReport('?add_section=imap.Work&add_uid=902&add_from='
+      + encodeURIComponent('Work Team <work@example.test>') + '&add_subject=' + encodeURIComponent('Work mail 902'));
+    await app.pollNotifications();
+    check(notices.length === noticeCountBeforeWork + 1
+      && notices[notices.length - 1].title === 'Work Team'
+      && notices[notices.length - 1].options.body === 'Work mail 902 · Work'
+      && notices[notices.length - 1].options.tag === 'email-reader-imap.Work-902',
+      '多账户时通知正文附加账户名，并以账户区分 tag');
+    check(app.document.querySelector('#accountBox .account-name').textContent === 'demo@example.test',
+      '点击通知前当前账户仍为默认账户');
+    notices[notices.length - 1].onclick();
+    check(await waitFor(() => app.document.querySelector('#accountBox .account-name').textContent === 'work@example.test'
+      && layoutDoc.getElementById('subject')?.textContent === '测试邮件 902'
+      && app.document.getElementById('app').classList.contains('mobile-reading')),
+      '点击通知切换到对应账户并打开该邮件');
+    const afterWorkClick = await notifyReport();
+    check(afterWorkClick.message_requests[afterWorkClick.message_requests.length - 1]
+      === '/api/message/902?section=imap.Work&mailbox=INBOX', '打开通知邮件时请求对应账户与文件夹');
+    layoutDoc.querySelector('#accountBox .account-main').click();
+    const accountOptions = Array.from(layoutDoc.querySelectorAll('#accountBox .account-option'));
+    check(accountOptions.length === 2, '多账户菜单列出两个账户');
+    accountOptions.find(option => option.querySelector('.option-mail').textContent === 'demo@example.test').click();
+    check(await waitFor(() => app.document.querySelector('#accountBox .account-name').textContent === 'demo@example.test'),
+      '切换回默认账户');
+    await notifyReport('?reset=1');
+    await app.poll();
+    check(await waitFor(() => layoutDoc.querySelectorAll('#accountBox .account-option').length === 1
+      && layoutDoc.querySelectorAll('#list .mail').length === 2),
+      '恢复单账户夹具用于后续测试');
+    notifySelect.value = 'off';
+    notifySelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => notifySelect.value === 'off'
+      && app.localStorage.getItem('email-reader-notify') === 'off' && notifyHint.hidden),
+      '在设置中关闭通知后保存偏好并隐藏提示');
+    const offRequests = (await notifyReport()).requests;
+    await new Promise(resolve => setTimeout(resolve, 2600));
+    check((await notifyReport()).requests === offRequests, '关闭通知后停止轮询通知接口');
+    fakePermission = 'default'; nextPermission = 'granted';
+    const beforeReenable = (await notifyReport()).requests;
+    notifySelect.value = 'on';
+    notifySelect.dispatchEvent(new app.Event('change'));
+    check(await waitFor(() => notifySelect.value === 'on'
+      && app.localStorage.getItem('email-reader-notify') === 'on' && notifyHint.hidden),
+      '重新开启通知');
+    check(await waitUntil(async () => (await notifyReport()).requests > beforeReenable), '重新开启后重新建立基线');
+    await app.pollNotifications();
+    fakePermission = 'denied';
+    const beforeRevoke = (await notifyReport()).requests;
+    await app.pollNotifications();
+    check(await waitFor(() => notifySelect.value === 'off'
+      && app.localStorage.getItem('email-reader-notify') === 'off'
+      && !notifyHint.hidden && notifyHint.textContent === app.t('notifyDenied')),
+      '权限被收回后自动关闭通知并提示原因');
+    check((await notifyReport()).requests === beforeRevoke, '权限被收回时不请求通知接口');
+    const notifyPacks = await Promise.all(['zh-CN', 'en'].map(async code => (await fetch('/api/i18n/' + code)).json()));
+    check(notifyPacks.every(pack => pack.notifications && pack.notifyOff && pack.notifyOn
+      && pack.notifyDenied && pack.notifyUnsupported)
+      && notifyPacks[1].notifications === 'New mail notifications'
+      && notifyPacks[0].notifications === '新邮件通知',
+      '中英文语言包均包含通知开关与权限提示文案');
     // 移动端 ≤800px：单页切换、返回恢复列表滚动位置与侧栏抽屉
     const appEl = layoutDoc.getElementById('app');
     const sidebar = layoutDoc.getElementById('sidebar');

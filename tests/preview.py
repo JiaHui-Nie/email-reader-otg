@@ -32,6 +32,26 @@ def default_settings(port):
     }
 
 
+def default_notify_accounts():
+    return {
+        'imap': [
+            {'uid': '102', 'subject': '第二封邮件', 'from': 'Other <other@example.test>',
+             'date': 'Fri, 11 Dec 2026 11:00:00 +0800', 'seen': False},
+            {'uid': '101', 'subject': '可下载的测试邮件', 'from': 'Sender <sender@example.test>',
+             'date': 'Fri, 11 Dec 2026 10:00:00 +0800', 'seen': True},
+        ]
+    }
+
+
+def work_account():
+    return {
+        'section': 'imap.Work', 'name': 'Work', 'account': 'work@example.test', 'password_set': True,
+        'mailbox': 'INBOX', 'server': 'imap.example.test', 'port': 993, 'security': 'ssl',
+        'proxy': '', 'refresh_interval': 30, 'max_message_mb': 5, 'max_attachment_mb': 10,
+        'timeout': 20, 'load_remote_images': False, 'idle': False, 'high_fidelity': False, 'ready': True
+    }
+
+
 class PreviewHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT), **kwargs)
@@ -228,6 +248,7 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             self.wfile.write(body)
             return
         if path.startswith('/api/message/'):
+            self.server.message_requests.append(self.path)
             uid = path.rsplit('/', 1)[-1]
             self.send_json(200, {'uid': uid, 'subject': '测试邮件 ' + uid, 'from': 'Sender <sender@example.test>',
                                  'sender': '', 'to': 'demo@example.test', 'date': 'Fri, 11 Dec 2026 10:00:00 +0800',
@@ -241,6 +262,57 @@ class PreviewHandler(SimpleHTTPRequestHandler):
             if 'fail_more' in query:
                 self.server.fail_more = query['fail_more'][0] == '1'
             self.send_json(200, {'paged': self.server.paged_mode, 'fail_more': self.server.fail_more})
+            return
+        if path == '/test-notifications':
+            query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            if 'reset' in query:
+                self.server.notify_accounts = default_notify_accounts()
+                self.server.notify_fail = False
+                self.server.settings['accounts'] = [
+                    account for account in self.server.settings['accounts'] if account['section'] != 'imap.Work']
+            if 'multi' in query:
+                self.server.notify_accounts.setdefault('imap.Work', [
+                    {'uid': '901', 'subject': 'project plan', 'from': 'Boss <boss@example.test>',
+                     'date': 'Fri, 11 Dec 2026 09:00:00 +0800', 'seen': False}
+                ])
+                if not any(account['section'] == 'imap.Work' for account in self.server.settings['accounts']):
+                    self.server.settings['accounts'].append(work_account())
+            if 'add_section' in query and ('add_uid' in query or 'add_uids' in query):
+                section = query['add_section'][0]
+                uids = query['add_uids'][0].split(',') if 'add_uids' in query else [query['add_uid'][0]]
+                for uid in uids:
+                    self.server.notify_accounts.setdefault(section, []).insert(0, {
+                        'uid': uid,
+                        'subject': query.get('add_subject', ['New mail ' + uid])[0],
+                        'from': query.get('add_from', ['New Sender <new@example.test>'])[0],
+                        'date': 'Fri, 11 Dec 2026 13:00:00 +0800', 'seen': False
+                    })
+            if 'fail' in query:
+                self.server.notify_fail = query['fail'][0] == '1'
+            self.send_json(200, {
+                'requests': len(self.server.notify_requests),
+                'message_requests': self.server.message_requests,
+                'accounts': list(self.server.notify_accounts)
+            })
+            return
+        if path == '/api/notifications':
+            self.server.notify_requests.append(self.path)
+            if self.server.notify_fail:
+                self.send_json(502, {'error': 'Simulated notifications failure'})
+                return
+            accounts = []
+            for section, messages in self.server.notify_accounts.items():
+                base = next((account for account in self.server.settings['accounts']
+                             if account['section'] == section), {})
+                accounts.append({
+                    'section': section,
+                    'name': base.get('name', '') or (section[5:] if section.lower().startswith('imap.') else ''),
+                    'account': base.get('account', 'demo@example.test'),
+                    'mailbox': base.get('mailbox', 'INBOX'),
+                    'total': len(messages), 'error': '',
+                    'messages': messages[:5]
+                })
+            self.send_json(200, {'accounts': accounts})
             return
         if path == '/api/messages':
             payload = self.messages_payload(urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query))
@@ -327,6 +399,10 @@ def main():
         server.seen_fail = False
         server.paged_mode = False
         server.fail_more = False
+        server.notify_requests = []
+        server.message_requests = []
+        server.notify_fail = False
+        server.notify_accounts = default_notify_accounts()
         server.settings = default_settings(server.server_port)
         # 文件夹测试数据：特殊用途属性、名称回退、多级 "/" 路径与 modified UTF-7 编码名称
         server.folders = {
@@ -357,7 +433,7 @@ def main():
             with tempfile.TemporaryDirectory(prefix='email-preview-browser-') as profile:
                 result = subprocess.run([
                     executable, '--headless', '--no-first-run', '--disable-background-networking',
-                    '--user-data-dir=' + profile, '--dump-dom', '--virtual-time-budget=15000', url
+                    '--user-data-dir=' + profile, '--dump-dom', '--virtual-time-budget=25000', url
                 ], capture_output=True, encoding='utf-8', errors='replace', timeout=90)
             report = re.search(r'<pre id="results" data-status="([^"]+)">(.*?)</pre>', result.stdout, re.S)
             if report:
