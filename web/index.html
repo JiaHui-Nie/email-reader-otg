@@ -1475,7 +1475,16 @@ function safeHtmlDetailed(html, images = [], allowRemote = false, highFidelity =
 function safeHtml(html, images = [], allowRemote = false, highFidelity = false) {
   return safeHtmlDetailed(html, images, allowRemote, highFidelity).html;
 }
+function plainTextDisplay(text) {
+  return String(text || '')
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<!\[(?:if[^\]]*|endif)\]>/gi, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 function plainTextNode(text) {
+  text = plainTextDisplay(text);
   const pre = node('pre');
   const pattern = /https?:\/\/[^\s<>"'`]+/gi;
   let last = 0, match;
@@ -1651,7 +1660,8 @@ function showMessage(message, mode) {
       frame.srcdoc = cleaned.html; content.append(frame);
     } else {
       remoteButton.hidden = true;
-      const pre = plainTextNode(message.text || t('noTextBody'));
+      const visibleText = plainTextDisplay(message.text || '');
+      const pre = plainTextNode(visibleText || t('noTextBody'));
       content.append(pre);
       setFindRoot(pre);
     }
