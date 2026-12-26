@@ -52,8 +52,6 @@
   "to": "收件人：",
   "date": "时间：",
   "sentOnBehalf": "由 {sender} 代发",
-  "plainText": "纯文本",
-  "htmlBody": "HTML 正文",
   "loadRemoteImages": "加载外链图片（{n}）",
   "remoteImageBlocked": "[已拦截外链图片：{alt}]",
   "noTextBody": "这封邮件没有可显示的文字正文。",
