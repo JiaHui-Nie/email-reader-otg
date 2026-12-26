@@ -39,7 +39,7 @@ class MailService {
                 auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - began).count();
                 log("INFO", "Inbox refreshed: " + std::to_string(fresh.items.size()) + '/' + std::to_string(fresh.total) + " messages (" + std::to_string(elapsed) + " ms)");
             } catch (const std::exception& e) {
-                error = redact(e.what(), config_.password);
+                error = redact(redact(e.what(), config_.password), config_.proxy);
                 log("ERROR", error);
             }
             lock.lock();
@@ -150,7 +150,7 @@ int run(const std::vector<fs::path>& arguments) {
             if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
             respond(response, service.message(uid));
         } catch (const std::exception& e) {
-            auto error = redact(e.what(), config.password);
+            auto error = redact(redact(e.what(), config.password), config.proxy);
             log("ERROR", error);
             respond(response, {{"error", error}}, 502);
         }

@@ -3,7 +3,7 @@
 
 namespace mailapp {
 struct Config {
-    std::string server, username, password;
+    std::string server, username, password, proxy;
     std::string security = "ssl", mailbox = "INBOX";
     int imapPort = 993, httpPort = 8080, refreshSeconds = 30;
     int maxMessages = 50, maxMessageMb = 20, timeoutSeconds = 30;
@@ -61,6 +61,9 @@ inline Config loadConfig(const fs::path& path) {
     c.maxMessageMb = number("imap.max_message_mb", 20, 1, 100);
     c.timeoutSeconds = number("imap.timeout", 30, 5, 300);
     c.mailbox = str("imap.mailbox", "INBOX");
+    c.proxy = str("imap.proxy", "");
+    if (c.proxy.find_first_of("\r\n") != std::string::npos || c.proxy.find('\0') != std::string::npos)
+        throw std::runtime_error("config.ini: invalid imap.proxy");
     auto boolean = lower(str("http.open_browser", "true"));
     if (boolean != "true" && boolean != "false" && boolean != "1" && boolean != "0")
         throw std::runtime_error("config.ini: http.open_browser must be true or false");

@@ -19,6 +19,7 @@ username = yourname@example.com
 password = your_imap_app_password
 security = ssl
 mailbox = INBOX
+proxy = 
 refresh_interval = 30
 max_messages = 50
 max_message_mb = 20
@@ -41,6 +42,7 @@ open_browser = true
 | `password` | IMAP 授权密码，保存在本地配置文件中 |
 | `security` | `ssl`（加密直连）、`starttls`（强制升级加密）；`none` 供本地测试服务器使用 |
 | `mailbox` | 邮件文件夹，默认 `INBOX`；非 ASCII 文件夹名需填写服务器使用的 IMAP 名称 |
+| `proxy` | IMAP 代理，默认空：遵循 `http_proxy` / `https_proxy` / `ALL_PROXY` / `no_proxy` 环境变量；可填代理 URL（如 `http://127.0.0.1:7890`）或 `none` 禁用代理；本机地址始终直连 |
 | `refresh_interval` | 自动刷新间隔，单位秒，1–86400；一次刷新完成后开始计时 |
 | `max_messages` | 展示最新多少封邮件，默认 50，范围 1–200 |
 | `max_message_mb` | 单封邮件下载上限，含附件体积，默认 20 MB |
@@ -70,7 +72,7 @@ Windows 默认静态构建 libcurl 和编译器运行库，并使用系统 Schan
 
 ## 编译
 
-需要 **CMake 3.24+** 和支持 C++17 的编译器。Windows 默认下载并静态构建固定版本 **libcurl 8.24.0**，源码包经过 SHA-256 校验，首次配置需要联网；后续构建复用 `build/_deps`。只构建 IMAP/IMAPS 所需的库，不构建 curl 命令行工具。
+需要 **CMake 3.24+** 和支持 C++17 的编译器。Windows 默认下载并静态构建固定版本 **libcurl 8.24.0**，源码包经过 SHA-256 校验，首次配置需要联网；后续构建复用 `build/_deps`。只构建 IMAP/IMAPS 及 HTTP 代理隧道所需的库，不构建 curl 命令行工具。
 
 Windows，Visual Studio 2022 开发者命令行（安装“使用 C++ 的桌面开发”）：
 
