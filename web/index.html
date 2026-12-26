@@ -38,6 +38,7 @@
     .tools button.active { background: #e5effc; color: #1f5da1; border-color: #b2cbea; }
     .tools .hint { color: #8996a8; font-size: 12px; }
     pre { font-family: "Segoe UI", "Microsoft YaHei", sans-serif; font-size: 14px; line-height: 1.9; white-space: pre-wrap; overflow-wrap: anywhere; }
+    pre a { color: #1f5da1; }
     iframe { display: block; width: 100%; min-height: 56vh; border: 1px solid #edf0f5; border-radius: 5px; background: white; }
     #attachments { margin-top: 22px; padding-top: 15px; border-top: 1px solid #edf0f5; font-size: 12px; color: #8996a8; }
     [hidden] { display: none !important; }
@@ -98,6 +99,14 @@ async function poll() {
     renderList(state.messages);
   } catch (error) { notice('无法连接本地服务，请确认控制台中的程序仍在运行。' + error.message); }
   finally { polling = false; }
+}
+function linkHref(value) {
+  value = (value || '').trim();
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:', 'mailto:', 'tel:'].includes(url.protocol) && !url.username && !url.password) return url.href;
+  } catch (_) {}
+  return '';
 }
 function safeHtml(html, images = []) {
   // The template's owner document has no browsing context. Parse the full document there
@@ -196,9 +205,15 @@ function safeHtml(html, images = []) {
         child.setAttribute('decoding', 'async');
         continue;
       }
+      const link = child.tagName === 'A' ? linkHref(child.getAttribute('href')) : '';
       if (child.tagName === 'STYLE') child.textContent = cleanStylesheet(child.textContent);
       else clean(child);
       cleanAttributes(child);
+      if (link) {
+        child.setAttribute('href', link);
+        child.setAttribute('target', '_blank');
+        child.setAttribute('rel', 'noopener noreferrer');
+      }
       if (!allowed.has(child.tagName)) child.replaceWith(...child.childNodes);
     }
   }
@@ -212,6 +227,24 @@ function safeHtml(html, images = []) {
   const referrer = mail.createElement('meta'); referrer.name = 'referrer'; referrer.content = 'no-referrer';
   mail.head.prepend(charset, policy, referrer);
   return '<!doctype html>' + mail.documentElement.outerHTML;
+}
+function plainTextNode(text) {
+  const pre = node('pre');
+  const pattern = /https?:\/\/[^\s<>"'`]+/gi;
+  let last = 0, match;
+  while ((match = pattern.exec(text))) {
+    let raw = match[0].replace(/[.,;:!?，。、；：！？]+$/, '');
+    if (raw.endsWith(')') && (raw.match(/\)/g) || []).length > (raw.match(/\(/g) || []).length) raw = raw.slice(0, -1);
+    const href = linkHref(raw);
+    if (!href) continue;
+    pre.append(document.createTextNode(text.slice(last, match.index)));
+    const link = node('a', '', raw);
+    link.href = href; link.target = '_blank'; link.rel = 'noopener noreferrer';
+    pre.append(link);
+    last = match.index + raw.length;
+  }
+  pre.append(document.createTextNode(text.slice(last)));
+  return pre;
 }
 function showMessage(message) {
   $('reader').replaceChildren();
@@ -227,12 +260,12 @@ function showMessage(message) {
     plain.classList.toggle('active', mode === 'text'); html.classList.toggle('active', mode === 'html');
     if (mode === 'html') {
       const frame = document.createElement('iframe');
-      frame.title = '邮件 HTML 正文'; frame.setAttribute('sandbox', ''); frame.referrerPolicy = 'no-referrer';
+      frame.title = '邮件 HTML 正文'; frame.setAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox'); frame.referrerPolicy = 'no-referrer';
       frame.srcdoc = safeHtml(message.html, message.images); content.append(frame);
-    } else content.append(node('pre', '', message.text || '这封邮件没有可显示的文字正文。'));
+    } else content.append(plainTextNode(message.text || '这封邮件没有可显示的文字正文。'));
   }
   plain.addEventListener('click', () => view('text')); html.addEventListener('click', () => view('html'));
-  tools.append(plain, html, node('span', 'hint', '只读 · HTML 模式显示图片（含外链）'));
+  tools.append(plain, html, node('span', 'hint', '只读 · 显示图片（含外链）· 链接在新标签页打开'));
   $('reader').append(heading, metadata, tools, content);
   if (message.attachments.length) { const attachments = node('div', '', '附件（仅列出名称）：' + message.attachments.join('、')); attachments.id = 'attachments'; $('reader').append(attachments); }
   view(message.text ? 'text' : message.html ? 'html' : 'text');
