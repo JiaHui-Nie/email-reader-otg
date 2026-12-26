@@ -138,15 +138,15 @@ appFrame.addEventListener('load', async () => {
       && plainLink.getAttribute('target') === '_blank' && plainLink.getAttribute('rel') === 'noopener noreferrer',
       '纯文本正文中的网址自动转成安全链接');
     app.showMessage({subject: 'Outlook 条件注释', from: '', to: '', date: '',
-      text: ['前文', '<!--[if !mso]><!-->', '<!--[if false]><!-->', '<!--[if mso]>',
-        '<v:roundrect fillcolor="#0b57d0">', '</v:roundrect>', '<![endif]-->',
-        '正文内容', '<!--[if false]><!-->', '结尾'].join('\n'),
+      text: ['前文', '', '\u200a', '', '<!--[if !mso]><!-->', '', '<!--[if false]><!-->', '', '<!--[if mso]>',
+        '<v:roundrect fillcolor="#0b57d0">', '</v:roundrect>', '<![endif]-->', '', '正文内容', '',
+        '<!--[if false]><!-->', '', '结尾'].join('\r\n'),
       html: '', images: [], attachments: []});
     const plainPre = app.document.querySelector('#reader pre');
     const plainText = plainPre ? plainPre.textContent : '';
-    check(plainText.includes('前文') && plainText.includes('正文内容') && plainText.includes('结尾')
-      && !/<!--|<!\[|\[if |v:roundrect|-->/.test(plainText) && !/\n{3,}/.test(plainText),
-      '纯文本模式隐藏 Outlook 条件注释与 VML 标记，只保留可读正文');
+    check(plainText === '前文\n\n正文内容\n\n结尾'
+      && !/<!--|<!\[|\[if |v:roundrect|-->|\r/.test(plainText),
+      '纯文本模式隐藏 Outlook 条件注释与 VML 标记，并压缩 CRLF 与零宽空格造成的多余空行');
     const simpleTools = app.document.querySelector('#reader .tools');
     const modeToolButtons = Array.from(simpleTools ? simpleTools.querySelectorAll('button') : [])
       .filter(b => !b.hidden && b.textContent !== app.t('findPrev') && b.textContent !== app.t('findNext'));

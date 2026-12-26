@@ -1476,9 +1476,12 @@ function safeHtml(html, images = [], allowRemote = false, highFidelity = false) 
 }
 function plainTextDisplay(text) {
   return String(text || '')
+    .replace(/\r\n?/g, '\n')
     .replace(/<!--[\s\S]*?-->/g, '')
     .replace(/<!\[(?:if[^\]]*|endif)\]>/gi, '')
-    .replace(/[ \t]+\n/g, '\n')
+    // Lines containing only whitespace or zero-width characters render as blank gaps.
+    .replace(/^(?:[^\S\n]|[\u200b-\u200d\u2060\ufeff])*$/gm, '')
+    .replace(/[^\S\n]+$/gm, '')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
