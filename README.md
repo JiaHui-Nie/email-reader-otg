@@ -7,7 +7,7 @@ C++17 编写的轻量控制台程序，支持 Windows、Linux 和 macOS。直接
 1. 用记事本打开 **程序同目录的 `config.ini`**，填写 `[imap]` 的 `server`、`username`、`password`。密码通常是邮箱服务商生成的 **IMAP 授权码或应用专用密码**，需要先在邮箱设置中启用 IMAP。
 2. 核对 `port` 和 `security`。通常使用 `port = 993`、`security = ssl`；如果服务商要求 STARTTLS，使用其指定的端口（通常 143）和 `security = starttls`。
 3. Windows 双击 `email.exe`；Linux、macOS 在终端运行 `./email`。控制台会打印日志及 **http://localhost:8080**，默认自动打开浏览器。保持控制台运行。
-4. 点击邮件阅读正文。程序启动时立即读取一次邮件；之后网页向程序请求列表时，若距上次刷新已达 `refresh_interval` 秒则自动读取，否则直接返回当前列表。也可以点击“刷新”绕过间隔立即刷新。侧栏通过 IMAP `LIST` 显示服务器上的文件夹，点击可切换；收件箱、已发送、草稿、垃圾箱使用专属图标，其余文件夹归入“我的文件夹”。按 **Ctrl+C** 停止服务。
+4. 点击邮件阅读正文。程序启动时立即读取一次邮件；之后网页向程序请求列表时，若距上次刷新已达 `refresh_interval` 秒则自动读取，否则直接返回当前列表。也可以点击“刷新”绕过间隔立即刷新。账户设置 `idle = true` 且服务器支持 IMAP `IDLE` 时，程序另建一条连接实时等待服务器推送，有新邮件时立即刷新列表。侧栏通过 IMAP `LIST` 显示服务器上的文件夹，点击可切换；收件箱、已发送、草稿、垃圾箱使用专属图标，其余文件夹归入“我的文件夹”。按 **Ctrl+C** 停止服务。
 
 填写示例（请用自己的真实信息替换）：
 
@@ -54,6 +54,7 @@ open_browser = true
 | `timeout` | 每次 IMAP 请求超时秒数，默认 30；一次刷新通常包含两次请求 |
 | `load_remote_images` | 每个账户独立设置；`false`（默认）不加载 HTML 中的外链图片与 CSS 外链背景，`true` 直接加载 |
 | `high_fidelity` | 每个账户独立设置；`true` 启用高保真 HTML 预览（外链 CSS、网络字体、内联 SVG、VML / Outlook 条件注释），默认 `false` |
+| `idle` | 每个账户独立设置；`true` 且服务器 `CAPABILITY` 含 `IDLE` 时用独立连接实时监听新邮件，收到推送立即刷新（不受刷新间隔限制），服务器不支持时自动回退为请求驱动刷新，默认 `false` |
 | `[http] port` | 本地网页端口，默认 8080；占用时更换 |
 | `open_browser` | 是否启动时自动打开默认浏览器，`true` 或 `false` |
 

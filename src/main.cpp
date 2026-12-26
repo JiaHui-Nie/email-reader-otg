@@ -1,6 +1,7 @@
 #include <cctype>
 #include <set>
 #include "imap.hpp"
+#include "idle.hpp"
 #include "platform.hpp"
 #include "../third_party/httplib.h"
 #include "../third_party/json.hpp"
@@ -31,6 +32,7 @@ struct MailboxCache {
     std::mutex refreshMutex, searchMutex;
     Inbox inbox, searchInbox;
     bool refreshing = false, searchValid = false;
+    std::atomic<bool> stale{false};
     std::chrono::steady_clock::time_point lastRefresh{}, searchStamp{};
     std::string error, lastSuccess, searchQuery, searchError;
 };
@@ -44,6 +46,7 @@ struct AccountState {
     Json foldersCache = Json::array();
     std::chrono::steady_clock::time_point foldersStamp{};
     std::thread starter;
+    std::unique_ptr<IdleWatcher> watcher;
 
     explicit AccountState(const AppConfig& owner, Config c) : app(&owner), config(std::move(c)) {
         cacheFor(config.mailbox);
@@ -69,9 +72,12 @@ struct AccountState {
         auto* cache = cacheFor(mailbox);
         auto scoped = scopedConfig(mailbox);
         std::lock_guard<std::mutex> serialize(cache->refreshMutex);
+        auto stale = cache->stale.exchange(false);
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
-            if (!force && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
+            // An IMAP IDLE push marks the mailbox stale and refreshes at once,
+            // even when the configured interval has not elapsed yet.
+            if (!force && !stale && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(config.refreshSeconds)) return;
             cache->refreshing = true;
         }
         auto began = std::chrono::steady_clock::now();
@@ -143,8 +149,15 @@ struct AccountState {
             cache->lastRefresh = std::chrono::steady_clock::now();
         }
         starter = std::thread([this] { performRefresh(config.mailbox, true); });
+        if (config.idle) {
+            watcher = std::make_unique<IdleWatcher>(config, [this] { cacheFor(config.mailbox)->stale = true; });
+            watcher->start();
+        }
     }
-    void stop() { if (starter.joinable()) starter.join(); }
+    void stop() {
+        if (watcher) watcher->stop();
+        if (starter.joinable()) starter.join();
+    }
 };
 
 class MailService {
