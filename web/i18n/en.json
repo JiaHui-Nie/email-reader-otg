@@ -59,6 +59,7 @@
   "noTextBody": "This message has no displayable text body.",
   "attachments": "Attachments: ",
   "downloadAttachment": "Download attachment",
+  "downloadEml": "Download original message (.eml)",
   "maxAttachmentMb": "Attachment download limit (MB)",
   "mailHtmlTitle": "Message HTML body",
   "imageAlt": "[Image: {alt}]",

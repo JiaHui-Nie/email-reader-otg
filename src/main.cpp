@@ -30,6 +30,26 @@ inline void respond(httplib::Response& response, const Json& value, int status =
     response.status = status;
     response.set_content(value.dump(-1, ' ', false, Json::error_handler_t::replace), "application/json; charset=utf-8");
 }
+inline std::string emlFilename(const std::string& subject, std::uint64_t uid) {
+    std::string name;
+    for (unsigned char c : subject) {
+        // Drop path separators, control characters and characters invalid in Windows file names.
+        if (c < 0x20 || c == 0x7f || c == '/' || c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|') continue;
+        if (name.size() >= 80 && (c & 0xc0) != 0x80) break;
+        name.push_back(static_cast<char>(c));
+    }
+    while (!name.empty() && (name.front() == ' ' || name.front() == '.')) name.erase(name.begin());
+    while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+    return (name.empty() ? "message-" + std::to_string(uid) : name) + ".eml";
+}
+// RFC 6266 header: plain ASCII names go into filename="...", everything else keeps the
+// UTF-8 percent-encoded filename* and uses a predictable ASCII fallback name.
+inline std::string downloadDisposition(const std::string& filename, const std::string& fallback) {
+    bool plain = !filename.empty();
+    for (unsigned char c : filename)
+        if (c < 0x20 || c > 0x7e || c == '"' || c == '\\' || c == ';') { plain = false; break; }
+    return "attachment; filename=\"" + (plain ? filename : fallback) + "\"; filename*=UTF-8''" + urlEncode(filename);
+}
 
 struct MailboxCache {
     std::mutex mutex;
@@ -482,6 +502,26 @@ public:
         result.data = decodeTransferEncoding(fetchAttachmentPart(scoped, uid, *found, static_cast<std::size_t>(limit)), found->encoding);
         return result;
     }
+    struct RawMessage {
+        std::string filename, data;
+    };
+    RawMessage raw(const std::string& section, const std::string& mailbox, std::uint64_t uid) const {
+        auto state = find(section);
+        if (!state) throw std::runtime_error("Unknown account section");
+        auto cfg = state->configSnapshot();
+        if (!cfg.ready()) throw std::runtime_error("Configure the IMAP account first");
+        auto scoped = cfg;
+        scoped.mailbox = mailbox.empty() ? cfg.mailbox : mailbox;
+        log("INFO", "Downloading original message UID " + std::to_string(uid) + " from " + scoped.section + " / " + scoped.mailbox);
+        auto data = fetchMessage(scoped, uid);
+        FetchRecord record;
+        record.uid = uid;
+        record.literal = data;
+        RawMessage result;
+        result.filename = emlFilename(makeMailItem(record).subject, uid);
+        result.data = std::move(data);
+        return result;
+    }
 };
 
 struct LiveConfig {
@@ -875,14 +915,21 @@ int run(const std::vector<fs::path>& arguments) {
                 auto uid = std::stoull(request.matches[1].str());
                 if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
                 auto file = service.attachment(defaultSection(request), request.get_param_value("mailbox"), uid, request.matches[2].str());
-                auto ascii = file.filename;
-                for (auto& c : ascii) {
-                    auto byte = static_cast<unsigned char>(c);
-                    if (byte < 0x20 || byte > 0x7e || c == '"' || c == '\\' || c == ';') c = '_';
-                }
-                if (ascii.empty()) ascii = "attachment";
-                response.set_header("Content-Disposition", "attachment; filename=\"" + ascii + "\"; filename*=UTF-8''" + urlEncode(file.filename));
+                response.set_header("Content-Disposition", downloadDisposition(file.filename, "attachment"));
                 response.set_content(file.data, file.contentType);
+            } catch (const std::exception& e) {
+                auto error = service.redact(e.what());
+                log("ERROR", error);
+                respond(response, {{"error", error}}, 502);
+            }
+        });
+        server.Get(R"(/api/raw/([0-9]{1,10}))", [&](const httplib::Request& request, httplib::Response& response) {
+            try {
+                auto uid = std::stoull(request.matches[1].str());
+                if (!uid || uid > 0xffffffffULL) { respond(response, {{"error", "Invalid message UID"}}, 400); return; }
+                auto file = service.raw(defaultSection(request), request.get_param_value("mailbox"), uid);
+                response.set_header("Content-Disposition", downloadDisposition(file.filename, "message-" + std::to_string(uid) + ".eml"));
+                response.set_content(file.data, "message/rfc822");
             } catch (const std::exception& e) {
                 auto error = service.redact(e.what());
                 log("ERROR", error);

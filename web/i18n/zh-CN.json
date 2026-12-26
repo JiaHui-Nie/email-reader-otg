@@ -59,6 +59,7 @@
   "noTextBody": "这封邮件没有可显示的文字正文。",
   "attachments": "附件：",
   "downloadAttachment": "下载附件",
+  "downloadEml": "下载邮件原文 (.eml)",
   "maxAttachmentMb": "单个附件下载上限（MB）",
   "mailHtmlTitle": "邮件 HTML 正文",
   "imageAlt": "[图片：{alt}]",

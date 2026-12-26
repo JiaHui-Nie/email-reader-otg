@@ -628,6 +628,20 @@ def run(executable):
                 assert state.logins <= 6, state.logins
                 print('PASS: IMAP easy handle reuses the authenticated connection across refreshes')
 
+                with OPENER.open('http://127.0.0.1:%d/api/raw/101' % http_port, timeout=12) as response:
+                    raw_download = response.read()
+                    disposition = response.headers.get('Content-Disposition', '')
+                    assert response.status == 200 and raw_download == state.messages[101], (response.status, len(raw_download))
+                    assert response.headers.get('Content-Type', '').startswith('message/rfc822'), response.headers
+                    assert response.headers.get('X-Content-Type-Options') == 'nosniff'
+                    encoded_name = urllib.parse.quote('中文测试：欢迎使用本地邮箱.eml', safe='')
+                    assert "filename*=UTF-8''" + encoded_name in disposition, disposition
+                    assert 'filename="message-101.eml"' in disposition, disposition
+                assert not state.seen
+                assert request(http_port, '/api/raw/404')[0] == 502
+                assert request(http_port, '/api/raw/101?mailbox=Missing')[0] == 502
+                print('PASS: original message download returns raw .eml with subject filename and BODY.PEEK leaves it unread')
+
                 malformed = (b'From: malformed@example.test\r\nTo: reader@example.test\r\n'
                              b'Subject: malformed UTF-8 body\r\n'
                              b'Content-Type: text/plain; charset=utf-8\r\n'
@@ -702,6 +716,10 @@ def run(executable):
                 assert [item['uid'] for item in data['messages']] == ['303', '202'], data
                 assert request(http_port, '/api/message/303')[0] == 502
                 assert request(http_port, '/api/message/999')[0] == 502
+                status, error = request(http_port, '/api/raw/303')
+                assert status == 502 and 'max_message_mb' in error['error'], (status, error)
+                status, error = request(http_port, '/api/raw/999')
+                assert status == 502 and 'no longer exists' in error['error'], (status, error)
                 print('PASS: manual refresh, newest-N limit, oversized body and deleted-message errors')
 
                 with state.lock:
@@ -709,6 +727,8 @@ def run(executable):
                     state.reported_sizes[404] = 128
                 try:
                     status, error = request(http_port, '/api/message/404')
+                    assert status == 502 and 'size limit' in error['error'], error
+                    status, error = request(http_port, '/api/raw/404')
                     assert status == 502 and 'size limit' in error['error'], error
                 finally:
                     with state.lock:
@@ -971,6 +991,12 @@ def run(executable):
                 assert [m['uid'] for m in nested['messages']] == ['902'], nested
                 code, nested_body = request(multi_port, '/api/message/902?section=imap.Work&mailbox=Work%2FProjects%2F2026')
                 assert code == 200 and nested_body['subject'] == '2026 roadmap', nested_body
+                with OPENER.open('http://127.0.0.1:%d/api/raw/902?section=imap.Work&mailbox=Work%%2FProjects%%2F2026' % multi_port, timeout=12) as response:
+                    work_raw = response.read()
+                    disposition = response.headers.get('Content-Disposition', '')
+                    assert response.status == 200 and work_raw == state.folder_messages['Work/Projects/2026'][902]
+                    assert 'filename="2026 roadmap.eml"' in disposition, disposition
+                    assert "filename*=UTF-8''2026%20roadmap.eml" in disposition, disposition
                 assert [a['section'] for a in work['accounts']] == ['imap', 'imap.Work']
                 code, found = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects&q=project')
                 assert code == 200 and found['query'] == 'project', found

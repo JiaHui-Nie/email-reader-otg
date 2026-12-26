@@ -407,6 +407,75 @@ appFrame.addEventListener('load', async () => {
     check(readerEl.scrollTop > 0 && layoutDoc.getElementById('sidebar').getBoundingClientRect().top === 0
       && layoutDoc.documentElement.scrollTop === 0,
       '滚动详情正文时侧栏和页面保持不动');
+    // 邮件原文下载：阅读时 Ctrl+S 与列表右键菜单均触发 /api/raw
+    const liveMail = () => layoutDoc.querySelector('#list .mail[data-uid="101"]');
+    check(!!liveMail(), '邮件列表渲染出可右键的邮件条目');
+    liveMail().click();
+    check(await waitFor(() => layoutDoc.getElementById('subject') && layoutDoc.getElementById('subject').textContent === '测试邮件 101'),
+      '点击列表邮件后在正文区域打开对应邮件');
+    const expectedRaw = '/api/raw/101?section=imap&mailbox=' + encodeURIComponent('Work/Projects');
+    const downloads = [];
+    const originalAnchorClick = app.HTMLAnchorElement.prototype.click;
+    app.HTMLAnchorElement.prototype.click = function () {
+      downloads.push({href: this.getAttribute('href'), download: this.getAttribute('download')});
+    };
+    try {
+      const ctrlS = new app.KeyboardEvent('keydown', {key: 's', ctrlKey: true, bubbles: true, cancelable: true});
+      app.document.dispatchEvent(ctrlS);
+      check(ctrlS.defaultPrevented && downloads.length === 1 && downloads[0].href === expectedRaw && downloads[0].download === '',
+        '阅读邮件时 Ctrl+S 阻止浏览器保存网页并按当前账户与文件夹下载 .eml 原文');
+      const mailMenu = layoutDoc.getElementById('mailMenu');
+      check(mailMenu && mailMenu.hidden && layoutDoc.getElementById('mailDownload'),
+        '自定义邮件右键菜单初始隐藏并包含下载项');
+      const openMenu = () => {
+        const event = new app.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 160, clientY: 140});
+        liveMail().dispatchEvent(event);
+        return event;
+      };
+      const ctx = openMenu();
+      check(ctx.defaultPrevented && !mailMenu.hidden
+        && layoutDoc.getElementById('mailDownload').textContent === app.t('downloadEml'),
+        '右键邮件列表条目弹出下载原文菜单并阻止浏览器默认菜单');
+      const menuRect = mailMenu.getBoundingClientRect();
+      check(menuRect.left >= 0 && menuRect.top >= 0 && menuRect.right <= app.innerWidth && menuRect.bottom <= app.innerHeight,
+        '右键菜单位于视窗内');
+      check(layoutDoc.getElementById('subject').textContent === '测试邮件 101' && downloads.length === 1,
+        '右键不改变当前打开的邮件，也不立即触发下载');
+      layoutDoc.getElementById('mailDownload').click();
+      check(downloads.length === 2 && downloads[1].href === expectedRaw && mailMenu.hidden,
+        '点击右键菜单项下载对应邮件原文并关闭菜单');
+      const edgeEvent = new app.MouseEvent('contextmenu', {bubbles: true, cancelable: true,
+        clientX: app.innerWidth - 2, clientY: app.innerHeight - 2});
+      liveMail().dispatchEvent(edgeEvent);
+      const edgeRect = mailMenu.getBoundingClientRect();
+      check(!mailMenu.hidden && edgeRect.left >= 0 && edgeRect.top >= 0
+        && edgeRect.right <= app.innerWidth && edgeRect.bottom <= app.innerHeight,
+        '靠近窗口右下角的右键菜单自动收进视窗');
+      app.document.dispatchEvent(new app.KeyboardEvent('keydown', {key: 'Escape', bubbles: true}));
+      check(mailMenu.hidden, '按 Esc 关闭右键菜单');
+      openMenu();
+      layoutDoc.getElementById('searchInput').dispatchEvent(new app.MouseEvent('click', {bubbles: true}));
+      check(mailMenu.hidden, '点击页面其他位置关闭右键菜单');
+      openMenu();
+      layoutDoc.getElementById('list').dispatchEvent(new app.Event('scroll'));
+      check(mailMenu.hidden, '滚动邮件列表时关闭右键菜单');
+      openMenu();
+      app.dispatchEvent(new app.Event('resize'));
+      check(mailMenu.hidden, '窗口尺寸变化时关闭右键菜单');
+      const plainCtx = new app.MouseEvent('contextmenu', {bubbles: true, cancelable: true, clientX: 300, clientY: 300});
+      layoutDoc.getElementById('count').dispatchEvent(plainCtx);
+      check(!plainCtx.defaultPrevented && mailMenu.hidden, '右键非邮件区域保留浏览器默认菜单');
+      folderDoc.getElementById('settings').click();
+      check(await waitFor(() => !modal.hidden), '打开设置弹窗');
+      const blockedS = new app.KeyboardEvent('keydown', {key: 's', ctrlKey: true, bubbles: true, cancelable: true});
+      app.document.dispatchEvent(blockedS);
+      check(!blockedS.defaultPrevented && downloads.length === 2, '设置弹窗打开时 Ctrl+S 不下载邮件原文');
+      folderDoc.getElementById('settingsCancel').click();
+    } finally {
+      app.HTMLAnchorElement.prototype.click = originalAnchorClick;
+    }
+    const downloadReport = await (await fetch('/test-downloads')).json();
+    check(downloadReport.raw.length === 0, '测试中拦截锚点点击，未实际请求原文下载');
     appFrame.hidden = true;
     appFrame.style.display = '';
     appFrame.style.width = '';
