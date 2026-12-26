@@ -96,18 +96,33 @@ appFrame.addEventListener('load', async () => {
       + '<img src="/forbidden/image" onerror="parent.mailScriptExecuted=true">'
       + '<img src="javascript:alert(1)"><img src="data:image/svg+xml;base64,PHN2Zy8+">'
       + '<div background="javascript:alert(1)" style="background:url(file:///forbidden)">文字</div>'
-      + '<a href="javascript:alert(1)" onclick="alert(1)">链接文字</a></body></html>';
+      + '<a href="https://example.test/path?a=1&amp;b=2">安全链接</a>'
+      + '<a href="mailto:reader@example.test">邮件链接</a>'
+      + '<a href="tel:+8613800138000">电话链接</a>'
+      + '<a href="javascript:alert(1)" onclick="alert(1)">链接文字</a>'
+      + '<a href="data:text/html,bad">数据链接</a></body></html>';
     const cleaned = app.safeHtml(malicious);
     const inert = document.createElement('template'); inert.innerHTML = cleaned;
     check(!inert.content.querySelector('script,iframe,object,form,input,svg,base,link'), '活动标签和外部样式表得到移除');
     check(!Array.from(inert.content.querySelectorAll('*')).some(el => Array.from(el.attributes).some(a => /^on/i.test(a.name))), '事件属性得到移除');
     check(!/javascript:|file:|image\/svg|@import|@font-face|\/forbidden\//i.test(cleaned), 'CSS 与图片地址过滤，清理阶段未保留不支持的资源');
+    const links = Array.from(inert.content.querySelectorAll('a'));
+    check(links.some(a => a.getAttribute('href') === 'https://example.test/path?a=1&b=2'
+      && a.getAttribute('target') === '_blank' && a.getAttribute('rel') === 'noopener noreferrer'), '安全的 http/https 链接保留并在新标签页打开');
+    check(links.some(a => a.getAttribute('href') === 'mailto:reader@example.test')
+      && links.some(a => a.getAttribute('href') === 'tel:+8613800138000'), 'mailto 与 tel 链接保留');
+    check(!links.some(a => /^(?:javascript|data|file|vbscript):/i.test(a.getAttribute('href') || '')), '危险协议链接被移除');
     const policy = inert.content.querySelector('meta[http-equiv]');
     check(policy.content.includes("default-src 'none'") && policy.content.includes("form-action 'none'"), '预览内容安全策略仍然限制脚本、表单和资源');
     app.showMessage({subject: 'test', from: '', to: '', date: '', text: '', html: source, images, attachments: []});
     const production = app.document.querySelector('#reader iframe');
-    check(production.getAttribute('sandbox') === '' && production.referrerPolicy === 'no-referrer', '实际阅读界面保留完整 iframe 沙箱和 Referrer 限制');
+    check(production.getAttribute('sandbox') === 'allow-popups allow-popups-to-escape-sandbox' && production.referrerPolicy === 'no-referrer', '实际阅读界面保留受限 iframe 沙箱、仅允许弹窗打开链接，并限制 Referrer');
     check(!app.mailScriptExecuted && !window.mailScriptExecuted, '清理过程中未执行邮件脚本');
+    app.showMessage({subject: 'test', from: '', to: '', date: '', text: '详情见 https://example.test/guide。', html: '', images: [], attachments: []});
+    const plainLink = app.document.querySelector('#reader pre a');
+    check(plainLink && plainLink.getAttribute('href') === 'https://example.test/guide'
+      && plainLink.getAttribute('target') === '_blank' && plainLink.getAttribute('rel') === 'noopener noreferrer',
+      '纯文本正文中的网址自动转成安全链接');
     const requests = await (await fetch('/test-requests')).json();
     check(requests.length === 0, '清理前未请求图片、样式表、字体或嵌套页面');
     results.dataset.status = 'passed';
