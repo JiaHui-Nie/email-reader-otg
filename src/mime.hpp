@@ -95,6 +95,9 @@ inline std::string encodeBase64(const std::string& bytes) {
 inline std::string toUtf8(const std::string& bytes, std::string charset) {
     if (bytes.empty()) return "";
     charset = lower(trim(charset));
+    // Legacy GB2312 labels vary between clients; iconv on Linux/macOS only knows "gbk".
+    if (charset == "gb2312" || charset == "gb_2312-80" || charset == "csgb2312" ||
+        charset == "eucgb2312_cn" || charset == "euc-cn" || charset == "euccn") charset = "gbk";
 #ifdef _WIN32
     UINT codepage = CP_UTF8;
     static const std::map<std::string, UINT> pages = {
@@ -147,7 +150,6 @@ inline std::string toUtf8(const std::string& bytes, std::string charset) {
     return out;
 #else
     if (charset.empty() || charset == "utf8") charset = "utf-8";
-    if (charset == "gb2312" || charset == "gb_2312-80") charset = "gbk";
     auto converter = iconv_open("UTF-8", charset.c_str());
     if (converter == reinterpret_cast<iconv_t>(-1)) return bytes;
     struct ConverterGuard { iconv_t value; ~ConverterGuard() { iconv_close(value); } } guard{converter};
@@ -404,6 +406,8 @@ struct ParsedMime {
 inline void collectMimeParts(const std::string& raw, const std::string& prefix, ParsedMime& out, int depth = 0) {
     if (depth > 20) return;
     auto [head, body] = splitMessage(raw);
+    // Lambdas cannot capture structured bindings before C++20, so keep a plain reference.
+    const std::string& bodyRef = body;
     auto headers = parseHeaders(head);
     auto type = header(headers, "content-type");
     auto media = lower(trim(type.substr(0, type.find(';'))));
@@ -412,7 +416,7 @@ inline void collectMimeParts(const std::string& raw, const std::string& prefix, 
         if (boundary.empty()) return;
         auto emit = [&](std::size_t from, std::size_t to, int index) {
             auto section = prefix.empty() ? std::to_string(index) : prefix + "." + std::to_string(index);
-            collectMimeParts(body.substr(from, to - from), section, out, depth + 1);
+            collectMimeParts(bodyRef.substr(from, to - from), section, out, depth + 1);
         };
         std::size_t pos = 0, partStart = std::string::npos;
         int index = 0;
