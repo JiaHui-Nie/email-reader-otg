@@ -223,7 +223,7 @@ class MailState:
         self.reported_sizes = {}
         self.search_delay = 0.0
         self.logins = 0
-        self.force_disconnect = False
+        self.disconnect_generation = 0
         self.delete_after_search = False
         self.noop_drain_size = 0
         self.folder_messages = {}
@@ -240,6 +240,8 @@ class MockImap(socketserver.StreamRequestHandler):
     def handle(self):
         state = self.server.state
         self.mailbox = 'INBOX'
+        with state.lock:
+            self.disconnect_generation = state.disconnect_generation
         # Long enough that idle connections kept alive by libcurl are not closed
         # mid-test: login counts assert connection reuse, not this timeout.
         self.request.settimeout(120)
@@ -253,8 +255,11 @@ class MockImap(socketserver.StreamRequestHandler):
                 tag, command = line.split(' ', 1)
                 upper = command.upper()
                 with state.lock:
-                    disconnect = state.force_disconnect
-                    state.force_disconnect = False
+                    # Each already-open connection drops once per broadcast, so a
+                    # reconnect has to LOGIN again on every pooled session.
+                    disconnect = state.disconnect_generation != self.disconnect_generation
+                    if disconnect:
+                        self.disconnect_generation = state.disconnect_generation
                     if not upper.startswith('LOGIN '):
                         state.commands.append(command)
                 if disconnect:
@@ -936,11 +941,11 @@ def run(executable):
                         del state.reported_sizes[404]
                 print('PASS: streaming response limit also rejects underreported message sizes')
 
-                # A pooled IMAP session stays authenticated, so simulate a dropped
+                # Pooled IMAP sessions stay authenticated, so drop every open
                 # connection to force a fresh LOGIN that the server rejects.
                 with state.lock:
                     state.fail_login = True
-                    state.force_disconnect = True
+                    state.disconnect_generation += 1
                 request(http_port, '/api/refresh', 'POST')
                 until(lambda: 'login failed' in request(http_port)[1]['error'], 'login error surfaced')
                 assert [m['uid'] for m in request(http_port)[1]['messages']] == ['303', '202', '101']
@@ -1192,7 +1197,12 @@ def run(executable):
                 listed = {f['name']: f['attributes'] for f in folders['folders']}
                 assert {'INBOX', 'Sent', 'Work/Projects', 'Work/Projects/2026', '&XfJSIJZkkK5O9g-'} <= set(listed), folders
                 assert '\\trash' in listed['Trash'] and '\\junk' in listed['Junk'] and '\\noselect' in listed['Work'], listed
-                code, work = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects')
+                # The first request for a folder answers from the cache and starts the
+                # refresh in the background, so poll until the page is filled.
+                def work_folder_ready():
+                    code, data = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects')
+                    return (code, data) if code == 200 and [m['uid'] for m in data['messages']] == ['901'] else None
+                code, work = until(work_folder_ready, 'first load of the Work/Projects folder')
                 assert code == 200 and work['mailbox'] == 'Work/Projects', work
                 assert [m['uid'] for m in work['messages']] == ['901'], work
                 code, body = request(multi_port, '/api/message/901?section=imap.Work&mailbox=Work%2FProjects')
@@ -1206,7 +1216,10 @@ def run(executable):
                 assert code == 200 and marked == {'ok': True, 'uid': '901', 'seen': False} and 901 not in state.seen, (code, marked)
                 assert request(multi_port, '/api/message/101/seen?section=imap.Missing', 'POST',
                                {'Content-Type': 'application/json'}, json.dumps({'seen': True}))[0] == 404
-                code, nested = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects%2F2026')
+                def nested_folder_ready():
+                    code, data = request(multi_port, '/api/messages?section=imap.Work&mailbox=Work%2FProjects%2F2026')
+                    return (code, data) if code == 200 and [m['uid'] for m in data['messages']] == ['902'] else None
+                code, nested = until(nested_folder_ready, 'first load of the Work/Projects/2026 folder')
                 assert code == 200 and nested['mailbox'] == 'Work/Projects/2026', nested
                 assert [m['uid'] for m in nested['messages']] == ['902'], nested
                 code, nested_body = request(multi_port, '/api/message/902?section=imap.Work&mailbox=Work%2FProjects%2F2026')
@@ -1572,7 +1585,11 @@ def run(executable):
                 assert 'refresh_interval = 2' in saved_text and 'load_remote_images = true' in saved_text, saved_text
                 assert 'max_messages' not in saved_text, saved_text
                 assert '[imap.Work]' in saved_text, saved_text
-                code, after = request(settings_port)
+                # Saving settings clears the caches, so the list is filled again in the background.
+                def after_saved():
+                    code, data = request(settings_port)
+                    return (code, data) if code == 200 and len(data.get('messages') or []) == 2 and data.get('total') == 2 else None
+                code, after = until(after_saved, 'list reloaded after saving settings')
                 assert code == 200 and 'max_messages' not in after and len(after['messages']) == 2 and after['total'] == 2, after
                 assert [a['section'] for a in after['accounts']] == ['imap', 'imap.Work'], after['accounts']
                 assert all('max_messages' not in a for a in after['accounts']), after['accounts']
