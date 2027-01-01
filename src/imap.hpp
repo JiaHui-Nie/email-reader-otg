@@ -257,7 +257,12 @@ inline std::string requestImap(const Config& c, const std::string& command, std:
 #if LIBCURL_VERSION_NUM >= 0x080600
             case CURLE_TOO_LARGE: reason = "IMAP response exceeds libcurl's size limit"; break;
 #endif
-            default: reason = "IMAP request failed (libcurl " + std::to_string(status) + ')';
+            default:
+                // SDK headers older than the runtime libcurl (common on macOS) do not
+                // declare CURLE_TOO_LARGE, so match its numeric value instead.
+                reason = status == 100 ? "IMAP response exceeds libcurl's size limit"
+                                       : "IMAP request failed (libcurl " + std::to_string(status) + ')';
+                break;
         }
         throw std::runtime_error(reason + ": " + redact(redact(trim(error[0] ? error : curl_easy_strerror(status)), c.password), c.proxy));
     }

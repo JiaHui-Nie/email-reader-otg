@@ -884,19 +884,22 @@ function syncSearchAvailability() {
 function renderAccountBox() {
   const list = accounts(), current = activeAccount();
   if (!list.length) accountMenuOpen = false;
-  const signature = JSON.stringify(list) + '|' + (current ? current.section : '') + '|' + currentLang + '|' + accountMenuOpen;
+  // state 在首次 /api/messages 返回前为 null，而该请求要等第一次收信完成，
+  // 因此这段时间显示「正在加载…」，不要误报成未配置邮箱。
+  const pending = !state;
+  const signature = JSON.stringify(list) + '|' + (current ? current.section : '') + '|' + currentLang + '|' + accountMenuOpen + '|' + pending;
   if (signature === accountBoxSignature && $('accountBox').childElementCount) return;
   accountBoxSignature = signature;
   const box = $('accountBox');
   box.replaceChildren();
   const main = node('button', 'account-main');
   main.type = 'button';
-  main.title = current ? `${sectionName(current)} · ${current.account || t('noAccount')}` : `${t('unconfiguredShort')} · config.ini`;
+  main.title = current ? `${sectionName(current)} · ${current.account || t('noAccount')}` : pending ? t('loading') : `${t('unconfiguredShort')} · config.ini`;
   const slot = node('span', 'nav-icon');
-  const avatar = node('div', 'avatar', avatarLabel(current));
+  const avatar = node('div', 'avatar', pending ? '…' : avatarLabel(current));
   avatar.title = main.title;
   slot.append(avatar);
-  main.append(slot, node('div', 'account-name', current ? (current.account || sectionName(current)) : t('unconfiguredShort')));
+  main.append(slot, node('div', 'account-name', current ? (current.account || sectionName(current)) : pending ? t('loading') : t('unconfiguredShort')));
   if (list.length > 1) {
     const caret = node('span', 'account-caret' + (accountMenuOpen ? ' open' : ''));
     caret.innerHTML = icon.down;
@@ -1519,8 +1522,15 @@ async function saveSettings() {
 }
 
 function listSignatureFor(messages) {
-  return currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|'
+  return emptyListState() + '|' + currentLang + '|' + timezonePref + '|' + timeFormatPref + '|' + selected + '|' + searchQuery + '|'
     + JSON.stringify(currentCapabilities()) + '|' + JSON.stringify(messages);
+}
+/* 空列表的提示文字取决于「加载中 / 未配置 / 正在读取 / 无邮件」，必须计入列表签名，
+   否则首次渲染后状态变化时提示不会更新。state 为 null 表示首次 /api/messages 尚未返回。 */
+function emptyListState() {
+  if (!state) return 'pending';
+  if (!state.configured) return 'unconfigured';
+  return state.refreshing ? 'refreshing' : 'ready';
 }
 function mailButton(message) {
   const unread = currentCapabilities().seen !== false && !message.seen;
@@ -1544,7 +1554,8 @@ function renderList(messages) {
   closeMailMenu();
   list.replaceChildren();
   if (!messages.length) {
-    list.append(node('div', 'empty', state && state.configured ? (state.refreshing ? t('readingMailbox') : t('noMessages')) : t('fillConfig')));
+    const key = {pending: 'loading', unconfigured: 'fillConfig', refreshing: 'readingMailbox', ready: 'noMessages'}[emptyListState()];
+    list.append(node('div', 'empty', t(key)));
     return;
   }
   for (const message of messages) list.append(mailButton(message));

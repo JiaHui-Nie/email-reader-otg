@@ -73,7 +73,7 @@ struct MailboxCache {
     std::map<std::uint64_t, MailItem> headers;
     bool refreshing = false, searchValid = false;
     std::atomic<bool> stale{false};
-    std::chrono::steady_clock::time_point lastRefresh{}, searchStamp{};
+    std::chrono::steady_clock::time_point lastRefresh{}, searchStamp{}, errorStamp{};
     std::string error, lastSuccess, searchQuery, searchError;
 };
 
@@ -98,9 +98,10 @@ struct AccountState {
     std::chrono::steady_clock::time_point foldersStamp{};
     std::uint64_t foldersGeneration = 0;
     std::mutex jobsMutex;
-    std::condition_variable jobsDone;
-    int activeJobs = 0;
-    bool stopping = false;
+    std::condition_variable jobsSignal;
+    std::thread refreshWorker;
+    std::string queuedMailbox;
+    bool queuedForce = false, stopping = false;
     std::mutex watcherMutex;
     std::unique_ptr<MailWatcher> watcher;
 
@@ -167,12 +168,17 @@ struct AccountState {
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
             cache->refreshing = false;
-            cache->error = std::move(failure);
-            if (cache->error.empty()) {
+            if (failure.empty()) {
                 cache->ids = std::move(ids);
                 for (const auto& item : firstPage) cache->headers[item.uid] = item;
                 pruneHeaders(*cache);
+                // A success only clears errors older than itself: a refresh that
+                // started before another one failed must not hide that failure.
+                if (began >= cache->errorStamp) cache->error.clear();
                 cache->lastSuccess = timestamp();
+            } else {
+                cache->error = std::move(failure);
+                cache->errorStamp = began;
             }
             // Both success and failure count as a refresh so a slow or broken
             // server is not hammered on every 2-second page poll.
@@ -188,20 +194,29 @@ struct AccountState {
         }
     }
     // Fetches headers that are not cached yet for the requested UIDs, then
-    // returns the cached items in the same order. Runs under refreshMutex so
-    // concurrent page loads and refreshes never duplicate a FETCH.
+    // returns the cached items in the same order. A FETCH runs under refreshMutex
+    // so concurrent page loads and refreshes never duplicate one, while a page
+    // whose headers are already cached never waits for a background refresh.
     std::vector<MailItem> headersFor(const std::string& mailbox, const Config& cfg, const std::vector<std::uint64_t>& slice) {
         auto cache = cacheFor(mailbox);
-        std::lock_guard<std::mutex> serialize(cache->refreshMutex);
         std::vector<std::uint64_t> missing;
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
             for (auto uid : slice) if (!cache->headers.count(uid)) missing.push_back(uid);
         }
         if (!missing.empty() && cfg.ready()) {
-            auto fetched = mailBackend(cfg).headersForIds(cfg, missing);
-            std::lock_guard<std::mutex> lock(cache->mutex);
-            for (const auto& item : fetched) cache->headers[item.uid] = item;
+            std::lock_guard<std::mutex> serialize(cache->refreshMutex);
+            // Recheck under the lock: a refresh that just finished may have cached them.
+            {
+                std::lock_guard<std::mutex> lock(cache->mutex);
+                missing.clear();
+                for (auto uid : slice) if (!cache->headers.count(uid)) missing.push_back(uid);
+            }
+            if (!missing.empty()) {
+                auto fetched = mailBackend(cfg).headersForIds(cfg, missing);
+                std::lock_guard<std::mutex> lock(cache->mutex);
+                for (const auto& item : fetched) cache->headers[item.uid] = item;
+            }
         }
         std::vector<MailItem> items;
         std::lock_guard<std::mutex> lock(cache->mutex);
@@ -212,27 +227,54 @@ struct AccountState {
         }
         return items;
     }
-    // Runs one refresh on a detached worker whose lifetime is tracked by activeJobs,
-    // so hot config updates never block on a slow or unreachable server.
-    void spawnRefresh() {
+    // Queues one refresh on the account's long-lived worker. Keeping a single worker
+    // lets its thread-local IMAP session stay logged in across refreshes, and the
+    // caller never waits for a slow or unreachable server.
+    void queueRefresh(const std::string& mailbox, bool force) {
         auto cfg = configSnapshot();
         if (!cfg.ready()) return;
         {
             std::lock_guard<std::mutex> lock(jobsMutex);
             if (stopping) return;
-            ++activeJobs;
+            if (!refreshWorker.joinable()) refreshWorker = std::thread([this] { refreshLoop(); });
+            queuedMailbox = mailbox.empty() ? cfg.mailbox : mailbox;
+            queuedForce = queuedForce || force;
         }
-        auto mailbox = cfg.mailbox;
-        std::thread([this, mailbox] {
-            struct Finish {
-                AccountState* self;
-                ~Finish() {
-                    std::lock_guard<std::mutex> lock(self->jobsMutex);
-                    if (--self->activeJobs == 0) self->jobsDone.notify_all();
-                }
-            } finish{this};
-            try { performRefresh(mailbox, true); } catch (...) {}
-        }).detach();
+        jobsSignal.notify_one();
+    }
+    // The last queued mailbox wins and a forced request stays forced; performRefresh
+    // re-checks the interval itself, so a redundant wakeup costs nothing.
+    void refreshLoop() {
+        for (;;) {
+            std::string mailbox;
+            bool force = false;
+            {
+                std::unique_lock<std::mutex> lock(jobsMutex);
+                jobsSignal.wait(lock, [this] { return stopping || !queuedMailbox.empty(); });
+                if (stopping) return;
+                mailbox = queuedMailbox;
+                queuedMailbox.clear();
+                force = queuedForce;
+                queuedForce = false;
+            }
+            try { performRefresh(mailbox, force); } catch (...) {}
+        }
+    }
+    // Starts the interval-driven refresh on that worker instead of waiting for it, so
+    // page requests answer from the cache while the mailbox is being read.
+    // Returns whether a refresh is in flight after the call.
+    bool requestBackgroundRefresh(const std::string& mailbox) {
+        auto cfg = scopedConfig(mailbox);
+        if (!cfg.ready()) return false;
+        auto cache = cacheFor(mailbox);
+        {
+            std::lock_guard<std::mutex> lock(cache->mutex);
+            if (cache->refreshing) return true;
+            if (!cache->stale && std::chrono::steady_clock::now() - cache->lastRefresh < std::chrono::seconds(cfg.refreshSeconds))
+                return false;
+        }
+        queueRefresh(mailbox, false);
+        return true;
     }
     std::pair<std::vector<std::uint64_t>, std::string> searchIds(const std::string& mailbox, const std::string& query) {
         auto cfg = scopedConfig(mailbox);
@@ -327,11 +369,7 @@ struct AccountState {
     void start() {
         auto cfg = configSnapshot();
         if (!cfg.ready()) return;
-        {
-            std::lock_guard<std::mutex> lock(jobsMutex);
-            if (stopping) return;
-        }
-        spawnRefresh();
+        queueRefresh(cfg.mailbox, true);
         replaceWatcher(cfg);
     }
     void stop() {
@@ -339,9 +377,9 @@ struct AccountState {
             std::lock_guard<std::mutex> lock(jobsMutex);
             stopping = true;
         }
+        jobsSignal.notify_all();
         stopWatcher();
-        std::unique_lock<std::mutex> lock(jobsMutex);
-        jobsDone.wait(lock, [&] { return activeJobs == 0; });
+        if (refreshWorker.joinable()) refreshWorker.join();
     }
     // Applies an edited account without restarting: connection changes drop
     // cached mail and refetch in the background, while display-only options
@@ -370,7 +408,7 @@ struct AccountState {
         }
         bool watcherChanged = connectionChanged || old.idle != next.idle || old.timeoutSeconds != next.timeoutSeconds;
         if (watcherChanged) replaceWatcher(next);
-        if (next.ready() && (connectionChanged || !old.ready())) spawnRefresh();
+        if (next.ready() && (connectionChanged || !old.ready())) queueRefresh(next.mailbox, true);
     }
 };
 
@@ -466,10 +504,10 @@ public:
         result["section"] = state->configSnapshot().section;
         return result;
     }
-    // Called only by GET /api/messages: refresh when the elapsed time since
-    // the last refresh reaches refresh_interval, otherwise return the cache.
-    // Returns one page of the descending UID list; pass before_uid to load
-    // older messages and limit to ask for the already loaded window on polls.
+    // Called only by GET /api/messages: answers from the cache at once and starts a
+    // background refresh when refresh_interval elapsed, so the page never waits for
+    // the mail server. Returns one page of the descending UID list; pass before_uid
+    // to load older messages and limit to ask for the already loaded window on polls.
     Json snapshot(const std::string& section, const std::string& mailbox, const std::string& query,
                   std::uint64_t beforeUid, std::size_t limit) {
         auto state = find(section);
@@ -478,7 +516,7 @@ public:
         auto target = mailbox.empty() ? cfg.mailbox : mailbox;
         if (cfg.protocol == "pop3") target = "INBOX";
         const auto& backend = mailBackend(cfg);
-        if (cfg.ready()) state->performRefresh(target, false);
+        bool refreshStarted = state->requestBackgroundRefresh(target);
         auto cache = state->cacheFor(target);
         std::vector<std::uint64_t> ids;
         std::string searchError;
@@ -492,7 +530,7 @@ public:
         {
             std::lock_guard<std::mutex> lock(cache->mutex);
             if (query.empty() || !cfg.ready()) ids = cache->ids;
-            refreshing = cache->refreshing;
+            refreshing = cache->refreshing || refreshStarted;
             lastSuccess = cache->lastSuccess;
             error = searchError.empty() ? cache->error : searchError;
         }
